@@ -1,5 +1,7 @@
 package com.lightmusic
 
+import com.lightmusic.model.Song
+
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
