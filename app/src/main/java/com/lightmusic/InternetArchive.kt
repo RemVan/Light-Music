@@ -2,33 +2,34 @@ package com.lightmusic
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 data class InternetArchiveTrack(
     val identifier: String,
@@ -43,47 +44,47 @@ data class InternetArchiveTrack(
 
 object InternetArchive {
 
-    private const val BASE = "https://archive.org"
-
-    private fun request(url: String): String {
-        val connection = URL(url).openConnection() as HttpURLConnection
-
-        try {
-            connection.requestMethod = "GET"
-            connection.connectTimeout = 15000
-            connection.readTimeout = 20000
-            connection.setRequestProperty("User-Agent", "LightMusic-Android")
-
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("Ошибка сервера: HTTP ${connection.responseCode}")
-            }
-
-            return connection.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            connection.disconnect()
-        }
-    }
+    private const val BASE_URL = "https://archive.org"
 
     private fun encode(value: String): String =
         URLEncoder.encode(value, "UTF-8")
 
+    private suspend fun getText(url: String): String =
+        withContext(Dispatchers.IO) {
+            val connection = URL(url).openConnection() as HttpURLConnection
+            try {
+                connection.connectTimeout = 15000
+                connection.readTimeout = 20000
+                connection.requestMethod = "GET"
+                connection.setRequestProperty(
+                    "User-Agent",
+                    "LightMusic/1.0 (Android)"
+                )
+                connection.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                connection.disconnect()
+            }
+        }
+
     suspend fun search(query: String): List<InternetArchiveTrack> =
         withContext(Dispatchers.IO) {
             val cleanQuery = query.trim()
-            if (cleanQuery.isBlank()) return@withContext emptyList()
+            if (cleanQuery.isEmpty()) return@withContext emptyList()
 
-            val searchUrl =
-                "$BASE/advancedsearch.php?q=${encode(cleanQuery)}" +
-                "&fl[]=identifier,title,creator,mediatype" +
-                "&rows=20&page=1&output=json"
+            val searchUrl = "$BASE_URL/advancedsearch.php" +
+                "?q=${encode("($cleanQuery) AND mediatype:audio")}" +
+                "&fl%5B%5D=identifier" +
+                "&fl%5B%5D=title" +
+                "&fl%5B%5D=creator" +
+                "&rows=30&page=1&output=json"
 
-            val response = JSONObject(request(searchUrl))
-            val docs = response
+            val searchJson = JSONObject(getText(searchUrl))
+            val docs = searchJson
                 .optJSONObject("response")
                 ?.optJSONArray("docs")
                 ?: return@withContext emptyList()
 
-            val result = mutableListOf<InternetArchiveTrack>()
+            val results = mutableListOf<InternetArchiveTrack>()
 
             for (i in 0 until docs.length()) {
                 val item = docs.optJSONObject(i) ?: continue
@@ -93,354 +94,419 @@ object InternetArchive {
                 try {
                     val track = loadTrack(
                         identifier = identifier,
-                        title = item.optString("title", "Без названия"),
-                        artist = item.optString("creator", "Неизвестный исполнитель")
+                        fallbackTitle = item.optString("title", identifier),
+                        fallbackArtist = item.optString("creator", "Неизвестный исполнитель")
                     )
-                    if (track != null) result.add(track)
+                    if (track != null) results.add(track)
                 } catch (_: Exception) {
                     // Пропускаем недоступные или неподходящие записи.
                 }
             }
 
-            result
+            results
         }
 
-    private fun loadTrack(
+    private suspend fun loadTrack(
         identifier: String,
-        title: String,
-        artist: String
+        fallbackTitle: String,
+        fallbackArtist: String
     ): InternetArchiveTrack? {
-        val metadata = JSONObject(
-            request("$BASE/metadata/${encode(identifier)}")
+        val metadataUrl = "$BASE_URL/metadata/${encode(identifier)}"
+        val root = JSONObject(getText(metadataUrl))
+        val metadata = root.optJSONObject("metadata") ?: JSONObject()
+        val files = root.optJSONArray("files") ?: return null
+
+        val audioExtensions = listOf(
+            ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".flac", ".wav"
         )
 
-        val meta = metadata.optJSONObject("metadata") ?: JSONObject()
-        val files = metadata.optJSONArray("files") ?: return null
-
-        val licenseUrl = meta.optString("licenseurl")
-            .ifBlank { meta.optString("license") }
-            .trim()
-
-        val license = recognizeLicense(licenseUrl)
-        val allowed = license != null
-
-        val candidates = mutableListOf<Pair<String, Long>>()
+        val candidates = mutableListOf<JSONObject>()
 
         for (i in 0 until files.length()) {
             val file = files.optJSONObject(i) ?: continue
             val name = file.optString("name")
-            val source = file.optString("source")
+            val lower = name.lowercase(Locale.ROOT)
 
-            if (source == "original" && isAudioFile(name)) {
-                candidates.add(
-                    name to file.optLong("size", Long.MAX_VALUE)
-                )
+            if (audioExtensions.any { lower.endsWith(it) } &&
+                file.optString("source") != "metadata"
+            ) {
+                candidates.add(file)
             }
         }
 
-        val selected = candidates
-            .sortedBy { it.second }
-            .firstOrNull()
-            ?: return null
+        val selected = candidates.firstOrNull {
+            it.optString("name").lowercase(Locale.ROOT).endsWith(".mp3")
+        } ?: candidates.firstOrNull() ?: return null
 
-        val encodedFile = selected.first
-            .split("/")
+        val fileName = selected.optString("name")
+        if (fileName.isBlank()) return null
+
+        val encodedPath = fileName.split("/")
             .joinToString("/") { encode(it) }
 
-        val url = "$BASE/download/${encode(identifier)}/$encodedFile"
+        val mediaUrl = "$BASE_URL/download/${encode(identifier)}/$encodedPath"
+
+        val licenseUrl = metadata.optString("licenseurl")
+            .ifBlank { metadata.optString("license") }
+
+        val rightsText = metadata.optString("rights")
+        val licenseResult = recognizeLicense(licenseUrl, rightsText)
 
         return InternetArchiveTrack(
             identifier = identifier,
-            title = title,
-            artist = artist,
-            fileName = selected.first,
-            streamUrl = url,
-            downloadUrl = if (allowed) url else null,
-            license = license ?: "Лицензия не подтверждена",
-            canDownload = allowed
+            title = metadata.optString("title").ifBlank { fallbackTitle },
+            artist = metadata.optString("creator").ifBlank { fallbackArtist },
+            fileName = fileName.substringAfterLast('/'),
+            streamUrl = mediaUrl,
+            downloadUrl = if (licenseResult.first) mediaUrl else null,
+            license = licenseResult.second,
+            canDownload = licenseResult.first
         )
     }
 
-    private fun isAudioFile(name: String): Boolean {
-        val extension = name.substringAfterLast('.', "").lowercase()
-        return extension in setOf(
-            "mp3", "m4a", "aac", "flac",
-            "ogg", "wav", "opus"
-        )
-    }
+    /**
+     * Разрешаем сохранение только при явном указании известной лицензии.
+     * Если права указаны неоднозначно или отсутствуют — сохранение запрещено.
+     */
+    private fun recognizeLicense(
+        licenseUrl: String,
+        rightsText: String
+    ): Pair<Boolean, String> {
+        val normalized = licenseUrl.trim()
+            .lowercase(Locale.ROOT)
+            .removeSuffix("/")
 
-    private fun recognizeLicense(value: String): String? {
-        val license = value.lowercase()
+        val rights = rightsText.trim()
 
         if (
-            license.contains("creativecommons.org/publicdomain") ||
-            license.contains("creativecommons.org/licenses/zero") ||
-            license.contains("publicdomain")
+            normalized.contains("creativecommons.org/publicdomain/zero/") ||
+            normalized.contains("creativecommons.org/publicdomain/mark/")
         ) {
-            return "Public Domain / CC0"
+            return true to "Public Domain / CC0"
         }
 
-        if (license.contains("creativecommons.org/licenses/")) {
-            val known = listOf(
-                "by-nc-nd", "by-nc-sa", "by-nc",
-                "by-nd", "by-sa", "by"
-            )
+        val knownCcLicense = Regex(
+            """^https?://creativecommons\.org/licenses/(by|by-sa|by-nc|by-nc-sa|by-nd|by-nc-nd)/([1-4]\.0|2\.0|2\.5|3\.0)$"""
+        )
 
-            val type = known.firstOrNull { license.contains("/$it/") }
-                ?: return null
+        if (knownCcLicense.matches(normalized)) {
+            val shortName = normalized
+                .substringAfter("/licenses/")
+                .replace("/", " ")
+                .uppercase(Locale.ROOT)
 
-            return "Creative Commons ${type.uppercase()}"
+            return true to "Creative Commons $shortName"
         }
 
-        return null
+        if (rights.contains("public domain", ignoreCase = true) &&
+            (rights.contains("public domain mark", ignoreCase = true) ||
+             rights.contains("CC0", ignoreCase = true))
+        ) {
+            return true to "Public Domain / CC0"
+        }
+
+        return false to if (rights.isNotBlank()) {
+            "Права не подтверждены: $rights"
+        } else {
+            "Лицензия не указана"
+        }
     }
 
     suspend fun download(
         context: Context,
         track: InternetArchiveTrack
     ): Uri = withContext(Dispatchers.IO) {
-        val url = track.downloadUrl
-            ?: throw IllegalStateException("Скачивание не разрешено лицензией")
+        require(track.canDownload && !track.downloadUrl.isNullOrBlank()) {
+            "Для этой записи не подтверждено разрешение на скачивание."
+        }
 
         val safeName = track.fileName
-            .substringAfterLast('/')
-            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .replace(Regex("""[\\/:*?"<>|]"""), "_")
             .ifBlank { "audio_${track.identifier}.mp3" }
 
-        val connection = URL(url).openConnection() as HttpURLConnection
-
-        try {
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            connection.setRequestProperty("User-Agent", "LightMusic-Android")
-
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("Ошибка загрузки: HTTP ${connection.responseCode}")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, safeName)
+                put(MediaStore.Audio.Media.MIME_TYPE, mimeType(safeName))
+                put(
+                    MediaStore.Audio.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_MUSIC}/Light Music"
+                )
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Audio.Media.DISPLAY_NAME, safeName)
-                    put(MediaStore.Audio.Media.MIME_TYPE, mimeType(safeName))
-                    put(
-                        MediaStore.Audio.Media.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_MUSIC}/Light Music"
-                    )
-                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+            val uri = resolver.insert(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                values
+            ) ?: error("Не удалось создать файл в медиатеке.")
+
+            try {
+                resolver.openOutputStream(uri)?.use { output ->
+                    downloadToOutput(track.downloadUrl, output)
+                } ?: error("Не удалось открыть файл для записи.")
+
+                val finish = ContentValues().apply {
+                    put(MediaStore.Audio.Media.IS_PENDING, 0)
                 }
+                resolver.update(uri, finish, null, null)
+                uri
+            } catch (error: Exception) {
+                resolver.delete(uri, null, null)
+                throw error
+            }
+        } else {
+            val musicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+                ?: error("Папка для сохранения недоступна.")
 
-                val resolver = context.contentResolver
-                val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                val uri = resolver.insert(collection, values)
-                    ?: throw IllegalStateException("Не удалось создать музыкальный файл")
+            val folder = File(musicDir, "Light Music")
+            if (!folder.exists() && !folder.mkdirs()) {
+                error("Не удалось создать папку для музыки.")
+            }
 
-                try {
-                    resolver.openOutputStream(uri)?.use { output ->
-                        connection.inputStream.use { input ->
-                            input.copyTo(output)
-                        }
-                    } ?: throw IllegalStateException("Не удалось записать файл")
+            val file = File(folder, safeName)
+            file.outputStream().use { output ->
+                downloadToOutput(track.downloadUrl, output)
+            }
 
-                    val finished = ContentValues().apply {
-                        put(MediaStore.Audio.Media.IS_PENDING, 0)
-                    }
-                    resolver.update(uri, finished, null, null)
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(file.absolutePath),
+                arrayOf(mimeType(safeName)),
+                null
+            )
 
-                    uri
-                } catch (e: Exception) {
-                    resolver.delete(uri, null, null)
-                    throw e
+            Uri.fromFile(file)
+        }
+    }
+
+    private fun downloadToOutput(
+        url: String,
+        output: java.io.OutputStream
+    ) {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 20000
+            connection.readTimeout = 30000
+            connection.setRequestProperty("User-Agent", "LightMusic/1.0 (Android)")
+            connection.connect()
+
+            if (connection.responseCode !in 200..299) {
+                error("Сервер вернул ошибку: ${connection.responseCode}")
+            }
+
+            BufferedInputStream(connection.inputStream).use { input ->
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
                 }
-            } else {
-                val directory = File(
-                    context.getExternalFilesDir(Environment.DIRECTORY_MUSIC),
-                    "Light Music"
-                )
-                if (!directory.exists()) directory.mkdirs()
-
-                val file = File(directory, safeName)
-                connection.inputStream.use { input ->
-                    file.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-
-                Uri.fromFile(file)
+                output.flush()
             }
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun mimeType(name: String): String =
-        when (name.substringAfterLast('.', "").lowercase()) {
+    private fun mimeType(fileName: String): String =
+        when (fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
             "mp3" -> "audio/mpeg"
             "m4a" -> "audio/mp4"
-            "aac" -> "audio/aac"
-            "flac" -> "audio/flac"
-            "ogg" -> "audio/ogg"
+            "ogg", "oga" -> "audio/ogg"
             "opus" -> "audio/opus"
+            "flac" -> "audio/flac"
             "wav" -> "audio/wav"
-            else -> "application/octet-stream"
+            else -> "audio/*"
         }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InternetArchiveScreen(
-    darkTheme: Boolean,
     onBack: () -> Unit,
     onPlay: (InternetArchiveTrack) -> Unit,
-    onSave: (InternetArchiveTrack) -> Unit
+    onSave: suspend (InternetArchiveTrack) -> Unit
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var tracks by remember { mutableStateOf<List<InternetArchiveTrack>>(emptyList()) }
+    var isSearching by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var savingId by remember { mutableStateOf<String?>(null) }
+    var playingId by remember { mutableStateOf<String?>(null) }
+
     val scope = rememberCoroutineScope()
 
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<InternetArchiveTrack>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Найди музыку в Internet Archive") }
-    var savingId by remember { mutableStateOf<String?>(null) }
-
-    val textColor = if (darkTheme) Color.White else Color(0xFF171717)
-    val secondary = if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
-    val background = if (darkTheme) Color(0xFF121212) else Color.White
-    val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
-
-    Scaffold(
-        containerColor = background,
-        topBar = {
-            TopAppBar(
-                title = { Text("Интернет-музыка", color = textColor) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        BackArrow(textColor)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = background
-                )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            TextButton(onClick = onBack) {
+                Text("← Назад")
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Интернет-музыка",
+                style = MaterialTheme.typography.titleLarge
             )
         }
-    ) { padding ->
-        Column(
-            Modifier.fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp)
-        ) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Название или исполнитель") },
-                singleLine = true
-            )
 
-            Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(12.dp))
 
-            Button(
-                onClick = {
-                    scope.launch {
-                        loading = true
-                        status = "Ищем музыку..."
-                        results = emptyList()
-
-                        try {
-                            results = InternetArchive.search(query)
-                            status = if (results.isEmpty()) {
-                                "Подходящие аудиозаписи не найдены"
-                            } else {
-                                "Найдено записей: ${results.size}"
-                            }
-                        } catch (e: Exception) {
-                            status = "Ошибка поиска: ${e.message ?: "нет соединения"}"
-                        }
-
-                        loading = false
-                    }
-                },
-                enabled = query.isNotBlank() && !loading,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(if (loading) "Поиск..." else "Найти")
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text("Название или исполнитель") },
+            trailingIcon = {
+                Icon(Icons.Default.Search, contentDescription = "Поиск")
             }
+        )
 
-            Spacer(Modifier.height(8.dp))
-            Text(status, color = secondary, fontSize = 12.sp)
-            Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(8.dp))
 
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp)
-            ) {
-                items(results, key = { it.identifier }) { track ->
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .background(surface, RoundedCornerShape(14.dp))
-                            .padding(14.dp)
-                    ) {
+        Button(
+            onClick = {
+                scope.launch {
+                    isSearching = true
+                    errorMessage = null
+                    tracks = emptyList()
+
+                    try {
+                        tracks = InternetArchive.search(query)
+                        if (tracks.isEmpty()) {
+                            errorMessage = "Ничего не найдено."
+                        }
+                    } catch (e: Exception) {
+                        errorMessage = e.message ?: "Не удалось выполнить поиск."
+                    } finally {
+                        isSearching = false
+                    }
+                }
+            },
+            enabled = query.isNotBlank() && !isSearching,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (isSearching) "Поиск…" else "Найти музыку")
+        }
+
+        errorMessage?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, color = MaterialTheme.colorScheme.error)
+        }
+
+        if (isSearching) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(tracks, key = { it.identifier }) { track ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Column(Modifier.padding(12.dp)) {
                         Text(
-                            track.title,
-                            color = textColor,
-                            fontWeight = FontWeight.SemiBold,
+                            text = track.title,
+                            style = MaterialTheme.typography.titleMedium,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
 
                         Text(
-                            track.artist,
-                            color = secondary,
-                            fontSize = 12.sp
+                            text = track.artist,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(4.dp))
 
                         Text(
-                            track.license,
-                            color = secondary,
-                            fontSize = 11.sp
+                            text = track.license,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
+                        Spacer(Modifier.height(8.dp))
+
                         Row(
-                            Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
-                                onClick = { onPlay(track) },
+                            OutlinedButton(
+                                onClick = {
+                                    playingId = track.identifier
+                                    onPlay(track)
+                                },
                                 modifier = Modifier.weight(1f)
                             ) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(4.dp))
                                 Text("Слушать")
                             }
 
-                            OutlinedButton(
-                                onClick = {
-                                    if (track.canDownload && savingId == null) {
-                                        savingId = track.identifier
+                            if (track.canDownload) {
+                                Button(
+                                    onClick = {
                                         scope.launch {
+                                            savingId = track.identifier
                                             try {
                                                 onSave(track)
+                                            } catch (e: Exception) {
+                                                errorMessage =
+                                                    e.message ?: "Не удалось сохранить файл."
                                             } finally {
                                                 savingId = null
                                             }
                                         }
+                                    },
+                                    enabled = savingId != track.identifier,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (savingId == track.identifier) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.Download,
+                                            contentDescription = null
+                                        )
                                     }
-                                },
-                                enabled = track.canDownload &&
-                                    savingId == null
-                            ) {
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        if (savingId == track.identifier) {
+                                            "Сохранение…"
+                                        } else {
+                                            "Сохранить"
+                                        }
+                                    )
+                                }
+                            } else {
                                 Text(
-                                    if (savingId == track.identifier) "..." else "Сохранить"
+                                    "Скачивание недоступно",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
-                        }
-
-                        if (!track.canDownload) {
-                            Text(
-                                "Скачивание недоступно: права не подтверждены",
-                                color = secondary,
-                                fontSize = 11.sp
-                            )
                         }
                     }
                 }
