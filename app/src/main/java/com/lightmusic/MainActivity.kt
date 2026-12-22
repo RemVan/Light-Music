@@ -2,6 +2,7 @@ package com.lightmusic
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.ClipData
@@ -10,6 +11,7 @@ import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -56,6 +58,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -67,8 +70,6 @@ data class Song(
     val album: String = "Без альбома",
     val voice: Boolean = false,
     val other: Boolean = false,
-
-    // Данные интернет-источника
     val sourceId: String? = null,
     val canDownload: Boolean = false,
     val downloadUrl: String? = null,
@@ -120,13 +121,18 @@ class MainActivity : ComponentActivity() {
     private var shuffleEnabled by mutableStateOf(false)
     private var repeatMode by mutableIntStateOf(Player.REPEAT_MODE_OFF)
 
-    // Состояние загрузки обновления
     private var updateDownloadStatus by mutableStateOf("")
     private var updateDownloadProgress by mutableFloatStateOf(0f)
     private var updateDownloading by mutableStateOf(false)
 
     private var pendingInstallFile: File? = null
     private var awaitingInstallPermission = false
+
+    // Internet Archive
+    private var internetResults by mutableStateOf<List<Song>>(emptyList())
+    private var internetSearchStatus by mutableStateOf("")
+    private var internetSearching by mutableStateOf(false)
+    private var internetSavingId by mutableStateOf<String?>(null)
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -239,6 +245,25 @@ class MainActivity : ComponentActivity() {
                 updateDownloadProgress = updateDownloadProgress,
                 updateDownloading = updateDownloading,
 
+                internetResults = internetResults,
+                internetSearchStatus = internetSearchStatus,
+                internetSearching = internetSearching,
+                internetSavingId = internetSavingId,
+
+                onInternetSearch = { query ->
+                    lifecycleScope.launch {
+                        searchInternetArchive(query)
+                    }
+                },
+                onPlayInternet = { song ->
+                    playSong(song, internetResults)
+                },
+                onSaveInternet = { song ->
+                    lifecycleScope.launch {
+                        saveInternetSong(song)
+                    }
+                },
+
                 onDownloadUpdate = { url, size, digest ->
                     downloadAndInstallUpdate(url, size, digest)
                 },
@@ -326,6 +351,324 @@ class MainActivity : ComponentActivity() {
                 updateDownloadStatus =
                     "Разрешение на установку не предоставлено"
             }
+        }
+    }
+
+    // ========================================================
+    // INTERNET ARCHIVE
+    // ========================================================
+
+    private fun internetLicenseAllowed(license: String): Boolean {
+        val value = license.lowercase()
+
+        val allowedMarkers = listOf(
+            "creativecommons.org/publicdomain/zero/",
+            "creativecommons.org/publicdomain/mark/",
+            "creativecommons.org/licenses/by/",
+            "creativecommons.org/licenses/by-sa/",
+            "creativecommons.org/licenses/by-nc/",
+            "creativecommons.org/licenses/by-nc-sa/",
+            "creativecommons.org/licenses/by-nd/",
+            "creativecommons.org/licenses/by-nc-nd/"
+        )
+
+        return allowedMarkers.any { value.contains(it) }
+    }
+
+    private suspend fun searchInternetArchive(query: String) {
+        if (query.isBlank() || internetSearching) return
+
+        internetSearching = true
+        internetSearchStatus = "Ищем музыку в Internet Archive..."
+        internetResults = emptyList()
+
+        try {
+            val results = withContext(Dispatchers.IO) {
+                val encodedQuery = URLEncoder.encode(
+                    "$query AND mediatype:audio",
+                    "UTF-8"
+                )
+
+                val searchUrl =
+                    "https://archive.org/advancedsearch.php" +
+                        "?q=$encodedQuery" +
+                        "&fl[]=identifier,title,creator" +
+                        "&rows=20&page=1&output=json"
+
+                val connection =
+                    URL(searchUrl).openConnection() as HttpURLConnection
+
+                val response = try {
+                    connection.requestMethod = "GET"
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 20000
+                    connection.setRequestProperty(
+                        "User-Agent",
+                        "LightMusic-Android"
+                    )
+
+                    if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                        throw IllegalStateException("Ошибка поиска Internet Archive")
+                    }
+
+                    connection.inputStream.bufferedReader().use {
+                        it.readText()
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+
+                val docs = JSONObject(response)
+                    .getJSONObject("response")
+                    .getJSONArray("docs")
+
+                val found = mutableListOf<Song>()
+
+                for (i in 0 until docs.length()) {
+                    val doc = docs.getJSONObject(i)
+                    val identifier = doc.optString("identifier")
+
+                    if (identifier.isBlank()) continue
+
+                    try {
+                        val metadataConnection =
+                            URL("https://archive.org/metadata/$identifier")
+                                .openConnection() as HttpURLConnection
+
+                        val metadataText = try {
+                            metadataConnection.connectTimeout = 10000
+                            metadataConnection.readTimeout = 15000
+                            metadataConnection.setRequestProperty(
+                                "User-Agent",
+                                "LightMusic-Android"
+                            )
+
+                            if (metadataConnection.responseCode != 200) {
+                                continue
+                            }
+
+                            metadataConnection.inputStream.bufferedReader().use {
+                                it.readText()
+                            }
+                        } finally {
+                            metadataConnection.disconnect()
+                        }
+
+                        val metadataJson = JSONObject(metadataText)
+                        val metadata = metadataJson.optJSONObject("metadata")
+                            ?: continue
+
+                        val license = metadata.optString("licenseurl")
+                        val files = metadataJson.optJSONArray("files")
+                            ?: continue
+
+                        val audioExtensions = setOf(
+                            "mp3", "m4a", "aac", "flac",
+                            "ogg", "opus", "wav"
+                        )
+
+                        val audioFiles = mutableListOf<JSONObject>()
+
+                        for (j in 0 until files.length()) {
+                            val file = files.optJSONObject(j) ?: continue
+                            val name = file.optString("name")
+                            val extension = name.substringAfterLast(
+                                '.',
+                                ""
+                            ).lowercase()
+
+                            if (
+                                extension in audioExtensions &&
+                                file.optString("source") == "original"
+                            ) {
+                                audioFiles.add(file)
+                            }
+                        }
+
+                        val audioFile = audioFiles.firstOrNull()
+                            ?: continue
+
+                        val fileName = audioFile.optString("name")
+                        if (fileName.isBlank()) continue
+
+                        val mediaUrl =
+                            "https://archive.org/download/$identifier/${Uri.encode(fileName)}"
+
+                        val title = doc.optString("title")
+                            .ifBlank { fileName.substringBeforeLast('.') }
+
+                        val creator = doc.optString("creator")
+                            .ifBlank { "Internet Archive" }
+
+                        found.add(
+                            Song(
+                                title = title,
+                                artist = creator,
+                                uri = Uri.parse(mediaUrl),
+                                folder = "Internet Archive",
+                                album = "Internet Archive",
+                                sourceId = identifier,
+                                canDownload = internetLicenseAllowed(license),
+                                downloadUrl = mediaUrl,
+                                license = license
+                            )
+                        )
+                    } catch (_: Exception) {
+                        // Пропускаем недоступную запись.
+                    }
+                }
+
+                found
+            }
+
+            internetResults = results
+            internetSearchStatus = if (results.isEmpty()) {
+                "Подходящие аудиозаписи не найдены"
+            } else {
+                "Найдено записей: ${results.size}"
+            }
+        } catch (e: Exception) {
+            internetSearchStatus =
+                "Ошибка поиска: ${e.message ?: "проверь подключение"}"
+        } finally {
+            internetSearching = false
+        }
+    }
+
+    private suspend fun saveInternetSong(song: Song) {
+        val identifier = song.sourceId ?: return
+        val downloadUrl = song.downloadUrl ?: return
+
+        if (!song.canDownload) {
+            internetSearchStatus =
+                "Для этой записи не подтверждены условия свободного скачивания"
+            return
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            internetSearchStatus =
+                "Сохранение в общую папку Music поддерживается на Android 10 и новее"
+            return
+        }
+
+        if (internetSavingId != null) return
+
+        internetSavingId = identifier
+        internetSearchStatus = "Скачиваем: ${song.title}"
+
+        try {
+            val savedSong = withContext(Dispatchers.IO) {
+                val connection =
+                    URL(downloadUrl).openConnection() as HttpURLConnection
+
+                connection.connectTimeout = 15000
+                connection.readTimeout = 30000
+                connection.instanceFollowRedirects = true
+                connection.setRequestProperty(
+                    "User-Agent",
+                    "LightMusic-Android"
+                )
+
+                try {
+                    if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                        throw IllegalStateException("Не удалось скачать файл")
+                    }
+
+                    val extension = downloadUrl
+                        .substringBefore('?')
+                        .substringAfterLast('.', "mp3")
+                        .lowercase()
+                        .let {
+                            if (it in setOf(
+                                    "mp3", "m4a", "aac", "flac",
+                                    "ogg", "opus", "wav"
+                                )
+                            ) it else "mp3"
+                        }
+
+                    val safeName = song.title
+                        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        .take(100)
+                        .ifBlank { "Internet Archive" }
+
+                    val mimeType = when (extension) {
+                        "flac" -> "audio/flac"
+                        "ogg", "opus" -> "audio/ogg"
+                        "wav" -> "audio/wav"
+                        "m4a" -> "audio/mp4"
+                        else -> "audio/mpeg"
+                    }
+
+                    val values = ContentValues().apply {
+                        put(
+                            MediaStore.Audio.Media.DISPLAY_NAME,
+                            "$safeName.$extension"
+                        )
+                        put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                        put(
+                            MediaStore.Audio.Media.RELATIVE_PATH,
+                            "${Environment.DIRECTORY_MUSIC}/Light Music"
+                        )
+                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                    }
+
+                    val destination = contentResolver.insert(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        values
+                    ) ?: throw IllegalStateException(
+                        "Не удалось создать файл"
+                    )
+
+                    try {
+                        contentResolver.openOutputStream(destination)?.use { output ->
+                            connection.inputStream.use { input ->
+                                input.copyTo(output)
+                            }
+                        } ?: throw IllegalStateException(
+                            "Не удалось записать файл"
+                        )
+
+                        val finishValues = ContentValues().apply {
+                            put(MediaStore.Audio.Media.IS_PENDING, 0)
+                            put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                        }
+
+                        contentResolver.update(
+                            destination,
+                            finishValues,
+                            null,
+                            null
+                        )
+
+                        Song(
+                            title = song.title,
+                            artist = song.artist,
+                            uri = destination,
+                            folder = "Music/Light Music",
+                            album = song.album,
+                            sourceId = identifier
+                        )
+                    } catch (e: Exception) {
+                        contentResolver.delete(destination, null, null)
+                        throw e
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                if (songs.none { it.uri == savedSong.uri }) {
+                    songs.add(savedSong)
+                }
+                internetSearchStatus =
+                    "Сохранено в Music/Light Music: ${song.title}"
+            }
+        } catch (e: Exception) {
+            internetSearchStatus =
+                "Ошибка сохранения: ${e.message ?: "неизвестная ошибка"}"
+        } finally {
+            internetSavingId = null
         }
     }
 
@@ -459,7 +802,8 @@ class MainActivity : ComponentActivity() {
                 }
 
                 updateDownloadProgress = 1f
-                updateDownloadStatus = "Загрузка завершена. Подготовка установки..."
+                updateDownloadStatus =
+                    "Загрузка завершена. Подготовка установки..."
                 installDownloadedApk(apkFile)
 
             } catch (e: Exception) {
@@ -477,7 +821,8 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()
         ) {
             pendingInstallFile = file
@@ -971,6 +1316,14 @@ fun LightMusicApp(
     updateDownloading: Boolean,
     onDownloadUpdate: (String, Long, String) -> Unit,
 
+    internetResults: List<Song>,
+    internetSearchStatus: String,
+    internetSearching: Boolean,
+    internetSavingId: String?,
+    onInternetSearch: (String) -> Unit,
+    onPlayInternet: (Song) -> Unit,
+    onSaveInternet: (Song) -> Unit,
+
     onPlay: (Song) -> Unit,
     onPlayPlaylistSong: (Song, List<Song>) -> Unit,
     onToggle: () -> Unit,
@@ -1000,6 +1353,7 @@ fun LightMusicApp(
     var settingsOpen by remember { mutableStateOf(false) }
     var equalizerOpen by remember { mutableStateOf(false) }
     var playlistsOpen by remember { mutableStateOf(false) }
+    var internetOpen by remember { mutableStateOf(false) }
     var openedPlaylistId by remember { mutableStateOf<String?>(null) }
 
     var updateStatus by remember {
@@ -1161,6 +1515,20 @@ fun LightMusicApp(
                     onRepeat = onRepeat
                 )
 
+                internetOpen -> InternetArchiveScreen(
+                    songs = internetResults,
+                    status = internetSearchStatus,
+                    searching = internetSearching,
+                    savingId = internetSavingId,
+                    textColor = textColor,
+                    secondaryText = secondaryText,
+                    surface = surface,
+                    onSearch = onInternetSearch,
+                    onPlay = onPlayInternet,
+                    onSave = onSaveInternet,
+                    onBack = { internetOpen = false }
+                )
+
                 else -> MusicScreen(
                     songs = songs,
                     selectedSong = selectedSong,
@@ -1179,6 +1547,7 @@ fun LightMusicApp(
                         playlistsOpen = true
                         openedPlaylistId = null
                     },
+                    onInternet = { internetOpen = true },
                     onPlay = onPlay,
                     onToggle = onToggle,
                     onNext = onNext,
@@ -1402,6 +1771,7 @@ fun MusicScreen(
     repeatMode: Int,
     onSettings: () -> Unit,
     onPlaylists: () -> Unit,
+    onInternet: () -> Unit,
     onPlay: (Song) -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
@@ -1471,6 +1841,9 @@ fun MusicScreen(
                     Text("Light Music", color = textColor, fontWeight = FontWeight.Bold)
                 },
                 actions = {
+                    TextButton(onClick = onInternet) {
+                        Text("Интернет", color = textColor)
+                    }
                     TextButton(onClick = onPlaylists) {
                         Text("Плейлисты", color = textColor)
                     }
@@ -1795,6 +2168,141 @@ fun SongRow(
             }
         }
         HorizontalDivider(color = surface)
+    }
+}
+
+// ============================================================
+// ЭКРАН INTERNET ARCHIVE
+// ============================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun InternetArchiveScreen(
+    songs: List<Song>,
+    status: String,
+    searching: Boolean,
+    savingId: String?,
+    textColor: Color,
+    secondaryText: Color,
+    surface: Color,
+    onSearch: (String) -> Unit,
+    onPlay: (Song) -> Unit,
+    onSave: (Song) -> Unit,
+    onBack: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text("Internet Archive", color = textColor)
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        BackArrow(textColor)
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp)
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Название или исполнитель") },
+                singleLine = true
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            Button(
+                onClick = { onSearch(query.trim()) },
+                enabled = query.isNotBlank() && !searching,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (searching) "Поиск..." else "Искать музыку")
+            }
+
+            if (status.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(status, color = secondaryText, fontSize = 13.sp)
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            LazyColumn {
+                items(songs, key = { it.uri.toString() }) { song ->
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 7.dp)
+                            .background(surface, RoundedCornerShape(12.dp))
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            song.title,
+                            color = textColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+
+                        Spacer(Modifier.height(3.dp))
+
+                        Text(
+                            song.artist,
+                            color = secondaryText,
+                            fontSize = 12.sp
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { onPlay(song) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Слушать")
+                            }
+
+                            if (song.canDownload) {
+                                OutlinedButton(
+                                    onClick = { onSave(song) },
+                                    enabled = savingId == null,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        if (savingId == song.sourceId) {
+                                            "Скачиваем..."
+                                        } else {
+                                            "Сохранить"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            if (song.license.isNotBlank()) {
+                                "Лицензия: ${song.license}"
+                            } else {
+                                "Лицензия не указана"
+                            },
+                            color = secondaryText,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
