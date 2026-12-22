@@ -2,6 +2,7 @@ package com.lightmusic
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -28,6 +29,7 @@ import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.delay
 
 data class Song(
     val title: String,
@@ -43,6 +45,8 @@ class MainActivity : ComponentActivity() {
 
     private var selectedSong by mutableStateOf<Song?>(null)
     private var isPlaying by mutableStateOf(false)
+    private var currentPosition by mutableLongStateOf(0L)
+    private var duration by mutableLongStateOf(0L)
 
     private val permissionLauncher =
         registerForActivityResult(
@@ -57,8 +61,14 @@ class MainActivity : ComponentActivity() {
         player = ExoPlayer.Builder(this).build()
 
         player.addListener(object : Player.Listener {
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                duration = player.duration.coerceAtLeast(0L)
+                currentPosition = player.currentPosition.coerceAtLeast(0L)
             }
         })
 
@@ -82,10 +92,21 @@ class MainActivity : ComponentActivity() {
                 songs = songs,
                 selectedSong = selectedSong,
                 isPlaying = isPlaying,
+                currentPosition = currentPosition,
+                duration = duration,
                 onPlay = { playSong(it) },
                 onToggle = { togglePlayback() },
                 onNext = { changeSong(1) },
-                onPrevious = { changeSong(-1) }
+                onPrevious = { changeSong(-1) },
+                onSeek = {
+                    player.seekTo(it)
+                    currentPosition = it
+                },
+                onProgress = {
+                    currentPosition =
+                        player.currentPosition.coerceAtLeast(0L)
+                    duration = player.duration.coerceAtLeast(0L)
+                }
             )
         }
     }
@@ -123,8 +144,10 @@ class MainActivity : ComponentActivity() {
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
-                val title = cursor.getString(titleColumn) ?: "Без названия"
-                val artist = cursor.getString(artistColumn) ?: "Неизвестный исполнитель"
+                val title =
+                    cursor.getString(titleColumn) ?: "Без названия"
+                val artist =
+                    cursor.getString(artistColumn) ?: "Неизвестный исполнитель"
 
                 val uri = ContentUris.withAppendedId(collection, id)
 
@@ -135,6 +158,9 @@ class MainActivity : ComponentActivity() {
 
     private fun playSong(song: Song) {
         selectedSong = song
+        currentPosition = 0L
+        duration = 0L
+
         player.setMediaItem(MediaItem.fromUri(song.uri))
         player.prepare()
         player.play()
@@ -154,6 +180,7 @@ class MainActivity : ComponentActivity() {
         if (songs.isEmpty()) return
 
         val currentIndex = songs.indexOf(selectedSong)
+
         val nextIndex = if (currentIndex < 0) {
             0
         } else {
@@ -174,25 +201,44 @@ fun LightMusicApp(
     songs: List<Song>,
     selectedSong: Song?,
     isPlaying: Boolean,
+    currentPosition: Long,
+    duration: Long,
     onPlay: (Song) -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
-    onPrevious: () -> Unit
+    onPrevious: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onProgress: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+
     val preferences = remember {
-        context.getSharedPreferences("light_music", MODE_PRIVATE)
+        context.getSharedPreferences(
+            "light_music",
+            Context.MODE_PRIVATE
+        )
     }
 
     var darkTheme by remember {
-        mutableStateOf(preferences.getBoolean("dark_theme", false))
+        mutableStateOf(
+            preferences.getBoolean("dark_theme", false)
+        )
     }
 
-    val background = if (darkTheme) Color(0xFF121212) else Color.White
-    val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
-    val textColor = if (darkTheme) Color.White else Color(0xFF171717)
-    val secondaryText = if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
-    val accent = if (darkTheme) Color.White else Color(0xFF222222)
+    val background =
+        if (darkTheme) Color(0xFF121212) else Color.White
+
+    val surface =
+        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
+
+    val textColor =
+        if (darkTheme) Color.White else Color(0xFF171717)
+
+    val secondaryText =
+        if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
+
+    val accent =
+        if (darkTheme) Color.White else Color(0xFF222222)
 
     val colors = if (darkTheme) {
         darkColorScheme(
@@ -240,6 +286,8 @@ fun LightMusicApp(
                     songs = songs,
                     selectedSong = selectedSong,
                     isPlaying = isPlaying,
+                    currentPosition = currentPosition,
+                    duration = duration,
                     background = background,
                     surface = surface,
                     textColor = textColor,
@@ -249,7 +297,9 @@ fun LightMusicApp(
                     onPlay = onPlay,
                     onToggle = onToggle,
                     onNext = onNext,
-                    onPrevious = onPrevious
+                    onPrevious = onPrevious,
+                    onSeek = onSeek,
+                    onProgress = onProgress
                 )
             }
         }
@@ -262,6 +312,8 @@ fun MusicScreen(
     songs: List<Song>,
     selectedSong: Song?,
     isPlaying: Boolean,
+    currentPosition: Long,
+    duration: Long,
     background: Color,
     surface: Color,
     textColor: Color,
@@ -271,8 +323,19 @@ fun MusicScreen(
     onPlay: (Song) -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
-    onPrevious: () -> Unit
+    onPrevious: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onProgress: () -> Unit
 ) {
+
+    LaunchedEffect(isPlaying, selectedSong) {
+        while (isPlaying) {
+            onProgress()
+            delay(500)
+        }
+        onProgress()
+    }
+
     Scaffold(
         containerColor = background,
         topBar = {
@@ -341,7 +404,43 @@ fun MusicScreen(
                 fontSize = 14.sp
             )
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(12.dp))
+
+            Slider(
+                value = currentPosition.coerceIn(
+                    0L,
+                    duration.coerceAtLeast(1L)
+                ).toFloat(),
+                onValueChange = {
+                    onSeek(it.toLong())
+                },
+                valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
+                enabled = duration > 0,
+                colors = SliderDefaults.colors(
+                    thumbColor = accent,
+                    activeTrackColor = accent,
+                    inactiveTrackColor = surface
+                )
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    formatTime(currentPosition),
+                    color = secondaryText,
+                    fontSize = 12.sp
+                )
+
+                Text(
+                    formatTime(duration),
+                    color = secondaryText,
+                    fontSize = 12.sp
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -418,6 +517,7 @@ fun MusicScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+
                                     Text(
                                         song.artist,
                                         color = secondaryText,
@@ -427,7 +527,11 @@ fun MusicScreen(
                                 }
 
                                 if (song == selectedSong) {
-                                    Text("♫", color = accent, fontSize = 20.sp)
+                                    Text(
+                                        "♫",
+                                        color = accent,
+                                        fontSize = 20.sp
+                                    )
                                 }
                             }
 
@@ -450,8 +554,11 @@ fun SettingsScreen(
     onThemeChange: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
-    val background = if (darkTheme) Color(0xFF121212) else Color.White
-    val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
+    val background =
+        if (darkTheme) Color(0xFF121212) else Color.White
+
+    val surface =
+        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
 
     Scaffold(
         containerColor = background,
@@ -500,6 +607,7 @@ fun SettingsScreen(
                         color = textColor,
                         fontWeight = FontWeight.Medium
                     )
+
                     Text(
                         if (darkTheme) "Включена" else "Выключена",
                         color = secondaryText,
@@ -561,4 +669,12 @@ fun SettingsScreen(
             )
         }
     }
+}
+
+fun formatTime(milliseconds: Long): String {
+    val totalSeconds = milliseconds / 1000
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+
+    return "%d:%02d".format(minutes, seconds)
 }
