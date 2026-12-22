@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.content.ContentUris
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,13 +31,14 @@ data class Song(
 class MainActivity : ComponentActivity() {
 
     private var player: ExoPlayer? = null
+    private val songs = mutableStateListOf<Song>()
 
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) {
             if (it) loadSongs()
         }
-
-    private val songs = mutableStateListOf<Song>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,6 +83,7 @@ class MainActivity : ComponentActivity() {
         songs.clear()
 
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+
         val projection = arrayOf(
             MediaStore.Audio.Media.TITLE,
             MediaStore.Audio.Media.ARTIST,
@@ -94,17 +97,22 @@ class MainActivity : ComponentActivity() {
             null,
             "${MediaStore.Audio.Media.TITLE} ASC"
         )?.use { cursor ->
+
             val titleColumn =
                 cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+
             val artistColumn =
                 cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+
             val idColumn =
                 cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
-                val uri = android.content.ContentUris.withAppendedId(
-                    collection, id
+
+                val uri = ContentUris.withAppendedId(
+                    collection,
+                    id
                 )
 
                 songs.add(
@@ -125,17 +133,22 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MusicScreen(
     songs: List<Song>,
     onPlay: (Song) -> Unit
 ) {
-    var selectedSong by remember { mutableStateOf<Song?>(null) }
+    var selectedSong by remember {
+        mutableStateOf<Song?>(null)
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Light Music") }
+                title = {
+                    Text("Light Music")
+                }
             )
         },
         bottomBar = {
@@ -154,12 +167,14 @@ fun MusicScreen(
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
+
                         Text("Сейчас играет")
                     }
                 }
             }
         }
     ) { padding ->
+
         if (songs.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -177,13 +192,18 @@ fun MusicScreen(
             ) {
                 items(songs) { song ->
                     ListItem(
-                        headlineContent = { Text(song.title) },
-                        supportingContent = { Text(song.artist) },
+                        headlineContent = {
+                            Text(song.title)
+                        },
+                        supportingContent = {
+                            Text(song.artist)
+                        },
                         modifier = Modifier.clickable {
                             selectedSong = song
                             onPlay(song)
                         }
                     )
+
                     HorizontalDivider()
                 }
             }
