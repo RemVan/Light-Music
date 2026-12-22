@@ -136,7 +136,3 @@ jobs:
           files: source/*/app/build/outputs/apk/release/app-release.apk
           fail_on_unmatched_files: true
           make_latest: true
-
-          files: source/*/app/build/outputs/apk/release/app-release.apk
-          fail_on_unmatched_files: true
-          make_latest: true
