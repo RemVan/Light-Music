@@ -46,9 +46,9 @@ jobs:
 
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew :app:assembleDebug
+            ./gradlew :app:assembleDebug --stacktrace --info
           else
-            gradle :app:assembleDebug
+            gradle :app:assembleDebug --stacktrace --info
           fi
 
       - name: Upload APK
