@@ -66,7 +66,13 @@ data class Song(
     val folder: String = "Без папки",
     val album: String = "Без альбома",
     val voice: Boolean = false,
-    val other: Boolean = false
+    val other: Boolean = false,
+
+    // Данные интернет-источника
+    val sourceId: String? = null,
+    val canDownload: Boolean = false,
+    val downloadUrl: String? = null,
+    val license: String = ""
 )
 
 data class Playlist(
