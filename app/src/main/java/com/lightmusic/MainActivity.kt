@@ -204,7 +204,9 @@ class MainActivity : ComponentActivity() {
                 equalizerBandLevels = equalizerBandLevels.toList(),
                 equalizerBandFrequencies = equalizerBandFrequencies.toList(),
 
-                onEqualizerEnabled = { setEqualizerEnabled(it) },
+                onEqualizerEnabled = {
+                    changeEqualizerEnabled(it)
+                },
                 onEqualizerBandChange = { index, level ->
                     setEqualizerBandLevel(index, level)
                 },
@@ -358,7 +360,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setEqualizerEnabled(enabled: Boolean) {
+    // Имя изменено, чтобы не конфликтовать с setter свойства equalizerEnabled.
+    private fun changeEqualizerEnabled(enabled: Boolean) {
         try {
             equalizer?.enabled = enabled
             equalizerEnabled = enabled
@@ -1651,7 +1654,6 @@ fun SettingsScreen(
                     )
                 }
 
-                // Новый раздел эквалайзера
                 Spacer(Modifier.height(24.dp))
 
                 Text(
