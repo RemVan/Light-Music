@@ -14,6 +14,7 @@ import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -25,7 +26,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,7 +53,11 @@ import java.util.UUID
 data class Song(
     val title: String,
     val artist: String,
-    val uri: Uri
+    val uri: Uri,
+    val folder: String = "Без папки",
+    val album: String = "Без альбома",
+    val voice: Boolean = false,
+    val other: Boolean = false
 )
 
 data class Playlist(
@@ -70,12 +77,10 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var player: ExoPlayer
 
-    // Эквалайзер
     private var equalizer: Equalizer? = null
     private var equalizerAvailable by mutableStateOf(false)
     private var equalizerEnabled by mutableStateOf(false)
     private var equalizerStatus by mutableStateOf("Запусти музыку")
-
     private var equalizerMinLevel by mutableIntStateOf(-1500)
     private var equalizerMaxLevel by mutableIntStateOf(1500)
 
@@ -94,30 +99,26 @@ class MainActivity : ComponentActivity() {
     private var folderLabel by mutableStateOf("Вся музыка")
     private var selectedFolder by mutableStateOf<Uri?>(null)
 
+    private var shuffleEnabled by mutableStateOf(false)
+    private var repeatMode by mutableIntStateOf(Player.REPEAT_MODE_OFF)
+
     private val permissionLauncher =
-        registerForActivityResult(
-            ActivityResultContracts.RequestPermission()
-        ) { granted ->
-            if (granted) loadSongsFromMediaStore()
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            if (it) loadSongsFromMediaStore()
         }
 
     private val folderPickerLauncher =
-        registerForActivityResult(
-            ActivityResultContracts.OpenDocumentTree()
-        ) { uri ->
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) {
                 try {
                     contentResolver.takePersistableUriPermission(
                         uri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-
                     selectedFolder = uri
 
-                    getSharedPreferences(
-                        "light_music",
-                        MODE_PRIVATE
-                    ).edit()
+                    getSharedPreferences("light_music", MODE_PRIVATE)
+                        .edit()
                         .putString("music_folder_uri", uri.toString())
                         .apply()
 
@@ -127,7 +128,6 @@ class MainActivity : ComponentActivity() {
                         ?: "Выбранная папка"
 
                     loadSongsFromFolder(uri)
-
                 } catch (_: Exception) {
                     folderLabel = "Не удалось открыть папку"
                 }
@@ -141,20 +141,27 @@ class MainActivity : ComponentActivity() {
         loadPlaylists()
 
         player.addListener(object : Player.Listener {
-
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
 
-            override fun onPlaybackStateChanged(playbackState: Int) {
+            override fun onPlaybackStateChanged(state: Int) {
                 duration = player.duration.coerceAtLeast(0L)
-                currentPosition =
-                    player.currentPosition.coerceAtLeast(0L)
+                currentPosition = player.currentPosition.coerceAtLeast(0L)
+            }
+
+            override fun onMediaItemTransition(
+                mediaItem: MediaItem?,
+                reason: Int
+            ) {
+                val uri = mediaItem?.localConfiguration?.uri
+                selectedSong = currentQueue.find { it.uri == uri }
+                currentPosition = 0L
+                duration = player.duration.coerceAtLeast(0L)
             }
         })
 
         player.addAnalyticsListener(object : AnalyticsListener {
-
             override fun onAudioSessionIdChanged(
                 eventTime: AnalyticsListener.EventTime,
                 audioSessionId: Int
@@ -175,7 +182,6 @@ class MainActivity : ComponentActivity() {
                     ?.substringAfterLast(':')
                     ?.ifBlank { "Выбранная папка" }
                     ?: "Выбранная папка"
-
                 loadSongsFromFolder(selectedFolder!!)
             } catch (_: Exception) {
                 selectedFolder = null
@@ -195,6 +201,9 @@ class MainActivity : ComponentActivity() {
                 duration = duration,
                 folderLabel = folderLabel,
 
+                shuffleEnabled = shuffleEnabled,
+                repeatMode = repeatMode,
+
                 equalizerAvailable = equalizerAvailable,
                 equalizerEnabled = equalizerEnabled,
                 equalizerStatus = equalizerStatus,
@@ -203,9 +212,7 @@ class MainActivity : ComponentActivity() {
                 equalizerBandLevels = equalizerBandLevels.toList(),
                 equalizerBandFrequencies = equalizerBandFrequencies.toList(),
 
-                onEqualizerEnabled = {
-                    changeEqualizerEnabled(it)
-                },
+                onEqualizerEnabled = { changeEqualizerEnabled(it) },
                 onEqualizerBandChange = { index, level ->
                     setEqualizerBandLevel(index, level)
                 },
@@ -217,72 +224,59 @@ class MainActivity : ComponentActivity() {
                 onToggle = { togglePlayback() },
                 onNext = { changeSong(1) },
                 onPrevious = { changeSong(-1) },
+                onShuffle = { toggleShuffle() },
+                onRepeat = { cycleRepeat() },
 
                 onSeek = {
                     player.seekTo(it)
                     currentPosition = it
                 },
-
                 onProgress = {
-                    currentPosition =
-                        player.currentPosition.coerceAtLeast(0L)
-                    duration =
-                        player.duration.coerceAtLeast(0L)
+                    currentPosition = player.currentPosition.coerceAtLeast(0L)
+                    duration = player.duration.coerceAtLeast(0L)
                 },
 
-                onChooseFolder = {
-                    folderPickerLauncher.launch(null)
-                },
-
-                onResetFolder = {
-                    resetMusicFolder()
-                },
+                onChooseFolder = { folderPickerLauncher.launch(null) },
+                onResetFolder = { resetMusicFolder() },
 
                 onCreatePlaylist = { name ->
                     playlists.add(
                         Playlist(
-                            id = UUID.randomUUID().toString(),
-                            name = name,
-                            songUris = emptyList()
+                            UUID.randomUUID().toString(),
+                            name,
+                            emptyList()
                         )
                     )
                     savePlaylists()
                 },
-
                 onRenamePlaylist = { id, newName ->
                     val index = playlists.indexOfFirst { it.id == id }
                     if (index >= 0) {
-                        playlists[index] =
-                            playlists[index].copy(name = newName)
+                        playlists[index] = playlists[index].copy(name = newName)
                         savePlaylists()
                     }
                 },
-
                 onDeletePlaylist = { id ->
                     playlists.removeAll { it.id == id }
                     savePlaylists()
                 },
-
                 onAddSongToPlaylist = { id, song ->
                     val index = playlists.indexOfFirst { it.id == id }
                     if (index >= 0) {
                         val playlist = playlists[index]
                         if (song.uri.toString() !in playlist.songUris) {
                             playlists[index] = playlist.copy(
-                                songUris = playlist.songUris +
-                                    song.uri.toString()
+                                songUris = playlist.songUris + song.uri.toString()
                             )
                             savePlaylists()
                         }
                     }
                 },
-
                 onRemoveSongFromPlaylist = { id, song ->
                     val index = playlists.indexOfFirst { it.id == id }
                     if (index >= 0) {
-                        val playlist = playlists[index]
-                        playlists[index] = playlist.copy(
-                            songUris = playlist.songUris.filterNot {
+                        playlists[index] = playlists[index].copy(
+                            songUris = playlists[index].songUris.filterNot {
                                 it == song.uri.toString()
                             }
                         )
@@ -293,15 +287,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // -------------------- ЭКВАЛАЙЗЕР --------------------
+    // ЭКВАЛАЙЗЕР
 
     private fun attachEqualizer(audioSessionId: Int) {
         if (audioSessionId <= 0) return
 
         try {
             equalizer?.release()
-            equalizer = null
-
             val effect = Equalizer(0, audioSessionId)
             val range = effect.bandLevelRange
 
@@ -311,43 +303,23 @@ class MainActivity : ComponentActivity() {
             equalizerBandLevels.clear()
             equalizerBandFrequencies.clear()
 
-            val prefs = getSharedPreferences(
-                "light_music",
-                MODE_PRIVATE
-            )
+            val prefs = getSharedPreferences("light_music", MODE_PRIVATE)
 
             for (i in 0 until effect.numberOfBands.toInt()) {
-                val savedLevel = prefs.getInt(
-                    "eq_band_$i",
-                    0
-                ).coerceIn(
-                    equalizerMinLevel,
-                    equalizerMaxLevel
-                )
+                val level = prefs.getInt("eq_band_$i", 0)
+                    .coerceIn(equalizerMinLevel, equalizerMaxLevel)
 
-                equalizerBandLevels.add(savedLevel)
-
-                equalizerBandFrequencies.add(
-                    effect.getCenterFreq(i.toShort())
-                )
-
-                effect.setBandLevel(
-                    i.toShort(),
-                    savedLevel.toShort()
-                )
+                equalizerBandLevels.add(level)
+                equalizerBandFrequencies.add(effect.getCenterFreq(i.toShort()))
+                effect.setBandLevel(i.toShort(), level.toShort())
             }
 
-            equalizerEnabled = prefs.getBoolean(
-                "eq_enabled",
-                false
-            )
-
+            equalizerEnabled = prefs.getBoolean("eq_enabled", false)
             effect.enabled = equalizerEnabled
 
             equalizer = effect
             equalizerAvailable = true
             equalizerStatus = "Эквалайзер доступен"
-
         } catch (_: Exception) {
             equalizer?.release()
             equalizer = null
@@ -363,51 +335,34 @@ class MainActivity : ComponentActivity() {
         try {
             equalizer?.enabled = enabled
             equalizerEnabled = enabled
-
-            getSharedPreferences(
-                "light_music",
-                MODE_PRIVATE
-            ).edit()
+            getSharedPreferences("light_music", MODE_PRIVATE)
+                .edit()
                 .putBoolean("eq_enabled", enabled)
                 .apply()
-
         } catch (_: Exception) {
             equalizerStatus = "Не удалось изменить настройку"
         }
     }
 
-    private fun setEqualizerBandLevel(
-        index: Int,
-        level: Int
-    ) {
+    private fun setEqualizerBandLevel(index: Int, level: Int) {
         if (index !in equalizerBandLevels.indices) return
 
-        val safeLevel = level.coerceIn(
-            equalizerMinLevel,
-            equalizerMaxLevel
-        )
+        val safeLevel = level.coerceIn(equalizerMinLevel, equalizerMaxLevel)
 
         try {
-            equalizer?.setBandLevel(
-                index.toShort(),
-                safeLevel.toShort()
-            )
-
+            equalizer?.setBandLevel(index.toShort(), safeLevel.toShort())
             equalizerBandLevels[index] = safeLevel
 
-            getSharedPreferences(
-                "light_music",
-                MODE_PRIVATE
-            ).edit()
+            getSharedPreferences("light_music", MODE_PRIVATE)
+                .edit()
                 .putInt("eq_band_$index", safeLevel)
                 .apply()
-
         } catch (_: Exception) {
             equalizerStatus = "Не удалось изменить частоту"
         }
     }
 
-    // -------------------- ПЛЕЙЛИСТЫ --------------------
+    // ПЛЕЙЛИСТЫ
 
     private fun loadPlaylists() {
         val saved = getSharedPreferences(
@@ -430,15 +385,9 @@ class MainActivity : ComponentActivity() {
 
                 playlists.add(
                     Playlist(
-                        id = item.optString(
-                            "id",
-                            UUID.randomUUID().toString()
-                        ),
-                        name = item.optString(
-                            "name",
-                            "Мой плейлист"
-                        ),
-                        songUris = uris
+                        item.optString("id", UUID.randomUUID().toString()),
+                        item.optString("name", "Мой плейлист"),
+                        uris
                     )
                 )
             }
@@ -451,27 +400,25 @@ class MainActivity : ComponentActivity() {
         val array = JSONArray()
 
         playlists.forEach { playlist ->
-            val songsArray = JSONArray()
-            playlist.songUris.forEach { songsArray.put(it) }
+            val songArray = JSONArray()
+            playlist.songUris.forEach { songArray.put(it) }
 
             array.put(
                 JSONObject().apply {
                     put("id", playlist.id)
                     put("name", playlist.name)
-                    put("songs", songsArray)
+                    put("songs", songArray)
                 }
             )
         }
 
-        getSharedPreferences(
-            "light_music",
-            MODE_PRIVATE
-        ).edit()
+        getSharedPreferences("light_music", MODE_PRIVATE)
+            .edit()
             .putString("playlists", array.toString())
             .apply()
     }
 
-    // -------------------- МУЗЫКА --------------------
+    // ЗАГРУЗКА МУЗЫКИ
 
     private fun requestAudioPermission() {
         val permission = if (Build.VERSION.SDK_INT >= 33) {
@@ -481,10 +428,8 @@ class MainActivity : ComponentActivity() {
         }
 
         if (
-            ContextCompat.checkSelfPermission(
-                this,
-                permission
-            ) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(this, permission) ==
+            PackageManager.PERMISSION_GRANTED
         ) {
             loadSongsFromMediaStore()
         } else {
@@ -492,60 +437,82 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isVoiceFile(name: String, path: String): Boolean {
+        val text = "$name $path".lowercase()
+        val words = listOf(
+            "recording", "record", "voice", "диктофон",
+            "голосовая", "голосовые", "запись", "записи",
+            "call recording", "звонок"
+        )
+        return words.any { it in text }
+    }
+
     private fun loadSongsFromMediaStore() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val found = mutableListOf<Song>()
-                val collection =
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
                 val projection = arrayOf(
                     MediaStore.Audio.Media._ID,
                     MediaStore.Audio.Media.TITLE,
-                    MediaStore.Audio.Media.ARTIST
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.ALBUM,
+                    MediaStore.Audio.Media.RELATIVE_PATH,
+                    MediaStore.Audio.Media.IS_MUSIC
                 )
-
-                val selection =
-                    "${MediaStore.Audio.Media.IS_MUSIC} != 0"
 
                 contentResolver.query(
                     collection,
                     projection,
-                    selection,
+                    null,
                     null,
                     "${MediaStore.Audio.Media.TITLE} ASC"
                 )?.use { cursor ->
-                    val idCol = cursor.getColumnIndexOrThrow(
-                        MediaStore.Audio.Media._ID
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                    val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                    val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                    val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                    val pathCol = cursor.getColumnIndex(
+                        MediaStore.Audio.Media.RELATIVE_PATH
                     )
-                    val titleCol = cursor.getColumnIndexOrThrow(
-                        MediaStore.Audio.Media.TITLE
-                    )
-                    val artistCol = cursor.getColumnIndexOrThrow(
-                        MediaStore.Audio.Media.ARTIST
+                    val musicCol = cursor.getColumnIndex(
+                        MediaStore.Audio.Media.IS_MUSIC
                     )
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
-                        val title =
-                            cursor.getString(titleCol) ?: "Без названия"
-                        val artist =
-                            cursor.getString(artistCol)
-                                ?.takeIf {
-                                    it.isNotBlank() && it != "<unknown>"
-                                }
-                                ?: "Неизвестный исполнитель"
+                        val title = cursor.getString(titleCol) ?: "Без названия"
+                        val artist = cursor.getString(artistCol)
+                            ?.takeIf { it.isNotBlank() && it != "<unknown>" }
+                            ?: "Неизвестный исполнитель"
+
+                        val album = cursor.getString(albumCol)
+                            ?.takeIf { it.isNotBlank() && it != "<unknown>" }
+                            ?: "Без альбома"
+
+                        val path = if (pathCol >= 0) {
+                            cursor.getString(pathCol) ?: ""
+                        } else ""
+
+                        val isMusic = musicCol < 0 || cursor.getInt(musicCol) != 0
+                        val voice = isVoiceFile(title, path)
+                        val folder = path.trim('/')
+                            .ifBlank { "Без папки" }
 
                         found.add(
                             Song(
-                                title,
-                                artist,
-                                ContentUris.withAppendedId(collection, id)
+                                title = title,
+                                artist = artist,
+                                uri = ContentUris.withAppendedId(collection, id),
+                                folder = folder,
+                                album = album,
+                                voice = voice,
+                                other = !isMusic && !voice
                             )
                         )
                     }
                 }
-
                 found
             }
 
@@ -559,25 +526,19 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val found = mutableListOf<Song>()
-
                 try {
-                    val rootId =
-                        DocumentsContract.getTreeDocumentId(treeUri)
-                    scanFolder(treeUri, rootId, found)
+                    val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+                    scanFolder(treeUri, rootId, "", found)
                 } catch (_: Exception) {
-                    // Папка недоступна или разрешение отозвано.
+                    // Папка недоступна.
                 }
-
                 found.sortedBy { it.title.lowercase() }
             }
 
             songs.clear()
             songs.addAll(result)
 
-            if (
-                selectedSong != null &&
-                songs.none { it.uri == selectedSong?.uri }
-            ) {
+            if (selectedSong != null && songs.none { it.uri == selectedSong?.uri }) {
                 player.stop()
                 selectedSong = null
                 isPlaying = false
@@ -591,13 +552,13 @@ class MainActivity : ComponentActivity() {
     private fun scanFolder(
         treeUri: Uri,
         documentId: String,
+        parentPath: String,
         result: MutableList<Song>
     ) {
-        val childrenUri =
-            DocumentsContract.buildChildDocumentsUriUsingTree(
-                treeUri,
-                documentId
-            )
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            documentId
+        )
 
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -605,13 +566,7 @@ class MainActivity : ComponentActivity() {
             DocumentsContract.Document.COLUMN_MIME_TYPE
         )
 
-        contentResolver.query(
-            childrenUri,
-            projection,
-            null,
-            null,
-            null
-        )?.use { cursor ->
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID
             )
@@ -624,42 +579,49 @@ class MainActivity : ComponentActivity() {
 
             while (cursor.moveToNext()) {
                 val id = cursor.getString(idCol)
-                val name =
-                    cursor.getString(nameCol) ?: "Без названия"
+                val name = cursor.getString(nameCol) ?: "Без названия"
                 val mime = cursor.getString(mimeCol) ?: ""
 
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    scanFolder(treeUri, id, result)
-                } else if (
-                    mime.startsWith("audio/") ||
-                    name.substringAfterLast('.', "").lowercase() in setOf(
-                        "mp3", "m4a", "aac", "flac",
-                        "ogg", "wav", "opus", "3gp"
+                    scanFolder(
+                        treeUri,
+                        id,
+                        if (parentPath.isBlank()) name else "$parentPath/$name",
+                        result
                     )
-                ) {
-                    val fileUri =
-                        DocumentsContract.buildDocumentUriUsingTree(
+                } else {
+                    val extension = name.substringAfterLast('.', "").lowercase()
+                    if (
+                        mime.startsWith("audio/") ||
+                        extension in setOf(
+                            "mp3", "m4a", "aac", "flac",
+                            "ogg", "wav", "opus", "3gp"
+                        )
+                    ) {
+                        val fileUri = DocumentsContract.buildDocumentUriUsingTree(
                             treeUri,
                             id
                         )
+                        val voice = isVoiceFile(name, parentPath)
 
-                    result.add(
-                        Song(
-                            name.substringBeforeLast('.', name),
-                            "Локальный файл",
-                            fileUri
+                        result.add(
+                            Song(
+                                title = name.substringBeforeLast('.', name),
+                                artist = "Локальный файл",
+                                uri = fileUri,
+                                folder = parentPath.ifBlank { "Без папки" },
+                                voice = voice
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
     }
 
     private fun resetMusicFolder() {
-        getSharedPreferences(
-            "light_music",
-            MODE_PRIVATE
-        ).edit()
+        getSharedPreferences("light_music", MODE_PRIVATE)
+            .edit()
             .remove("music_folder_uri")
             .apply()
 
@@ -668,26 +630,35 @@ class MainActivity : ComponentActivity() {
         requestAudioPermission()
     }
 
-    // -------------------- УПРАВЛЕНИЕ ПЛЕЕРОМ --------------------
+    // ПЛЕЕР, ПЕРЕМЕШИВАНИЕ И ПОВТОР
 
     private fun playSong(song: Song, queue: List<Song>) {
+        if (queue.isEmpty()) return
+
         currentQueue.clear()
         currentQueue.addAll(queue)
+
+        val startIndex = queue.indexOfFirst { it.uri == song.uri }
+            .coerceAtLeast(0)
 
         selectedSong = song
         currentPosition = 0L
         duration = 0L
 
-        player.setMediaItem(MediaItem.fromUri(song.uri))
+        player.setMediaItems(
+            queue.map { MediaItem.fromUri(it.uri) },
+            startIndex,
+            0L
+        )
+        player.shuffleModeEnabled = shuffleEnabled
+        player.repeatMode = repeatMode
         player.prepare()
         player.play()
     }
 
     private fun togglePlayback() {
         if (selectedSong == null) {
-            songs.firstOrNull()?.let {
-                playSong(it, songs.toList())
-            }
+            songs.firstOrNull()?.let { playSong(it, songs.toList()) }
         } else if (player.isPlaying) {
             player.pause()
         } else {
@@ -696,27 +667,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun changeSong(direction: Int) {
-        if (currentQueue.isEmpty()) {
-            if (songs.isEmpty()) return
-            currentQueue.addAll(songs)
+        if (player.mediaItemCount == 0) {
+            if (songs.isNotEmpty()) playSong(songs.first(), songs.toList())
+            return
         }
 
-        val currentIndex = currentQueue.indexOf(selectedSong)
-
-        val nextIndex = if (currentIndex < 0) {
-            0
+        if (direction > 0) {
+            player.seekToNextMediaItem()
         } else {
-            (currentIndex + direction + currentQueue.size) %
-                currentQueue.size
+            player.seekToPreviousMediaItem()
         }
+    }
 
-        playSong(currentQueue[nextIndex], currentQueue.toList())
+    private fun toggleShuffle() {
+        shuffleEnabled = !shuffleEnabled
+        player.shuffleModeEnabled = shuffleEnabled
+    }
+
+    private fun cycleRepeat() {
+        repeatMode = when (repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
+            Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
+        player.repeatMode = repeatMode
     }
 
     override fun onDestroy() {
         equalizer?.release()
         equalizer = null
-
         player.release()
         super.onDestroy()
     }
@@ -735,6 +714,8 @@ fun LightMusicApp(
     currentPosition: Long,
     duration: Long,
     folderLabel: String,
+    shuffleEnabled: Boolean,
+    repeatMode: Int,
 
     equalizerAvailable: Boolean,
     equalizerEnabled: Boolean,
@@ -751,6 +732,8 @@ fun LightMusicApp(
     onToggle: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
+    onShuffle: () -> Unit,
+    onRepeat: () -> Unit,
     onSeek: (Long) -> Unit,
     onProgress: () -> Unit,
     onChooseFolder: () -> Unit,
@@ -762,18 +745,12 @@ fun LightMusicApp(
     onRemoveSongFromPlaylist: (String, Song) -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-
     val preferences = remember {
-        context.getSharedPreferences(
-            "light_music",
-            Context.MODE_PRIVATE
-        )
+        context.getSharedPreferences("light_music", Context.MODE_PRIVATE)
     }
 
     var darkTheme by remember {
-        mutableStateOf(
-            preferences.getBoolean("dark_theme", false)
-        )
+        mutableStateOf(preferences.getBoolean("dark_theme", false))
     }
 
     var settingsOpen by remember { mutableStateOf(false) }
@@ -790,16 +767,11 @@ fun LightMusicApp(
 
     val scope = rememberCoroutineScope()
 
-    val background =
-        if (darkTheme) Color(0xFF121212) else Color.White
-    val surface =
-        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
-    val textColor =
-        if (darkTheme) Color.White else Color(0xFF171717)
-    val secondaryText =
-        if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
-    val accent =
-        if (darkTheme) Color.White else Color(0xFF222222)
+    val background = if (darkTheme) Color(0xFF121212) else Color.White
+    val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
+    val textColor = if (darkTheme) Color.White else Color(0xFF171717)
+    val secondaryText = if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
+    val accent = if (darkTheme) Color.White else Color(0xFF222222)
 
     val colors = if (darkTheme) {
         darkColorScheme(
@@ -832,7 +804,6 @@ fun LightMusicApp(
                 val result = fetchLatestUpdate(context)
                 updateAvailable = result.available
                 updateUrl = result.releaseUrl
-
                 updateStatus = if (result.available) {
                     "Доступна новая версия: ${result.version}"
                 } else {
@@ -840,150 +811,161 @@ fun LightMusicApp(
                 }
             } catch (_: Exception) {
                 updateAvailable = false
-                updateStatus =
-                    "Не удалось проверить. Проверь интернет."
+                updateStatus = "Не удалось проверить. Проверь интернет."
             }
 
             checkingUpdate = false
         }
     }
 
-    LaunchedEffect(Unit) {
-        checkUpdates()
-    }
+    LaunchedEffect(Unit) { checkUpdates() }
 
     MaterialTheme(colorScheme = colors) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = background
-        ) {
+        Surface(Modifier.fillMaxSize(), color = background) {
             when {
-                equalizerOpen -> {
-                    EqualizerScreen(
-                        darkTheme = darkTheme,
-                        available = equalizerAvailable,
-                        enabled = equalizerEnabled,
-                        status = equalizerStatus,
-                        minLevel = equalizerMinLevel,
-                        maxLevel = equalizerMaxLevel,
-                        levels = equalizerBandLevels,
-                        frequencies = equalizerBandFrequencies,
-                        onEnabledChange = onEqualizerEnabled,
-                        onBandChange = onEqualizerBandChange,
-                        onBack = { equalizerOpen = false }
-                    )
-                }
+                equalizerOpen -> EqualizerScreen(
+                    darkTheme,
+                    equalizerAvailable,
+                    equalizerEnabled,
+                    equalizerStatus,
+                    equalizerMinLevel,
+                    equalizerMaxLevel,
+                    equalizerBandLevels,
+                    equalizerBandFrequencies,
+                    onEqualizerEnabled,
+                    onEqualizerBandChange
+                ) { equalizerOpen = false }
 
-                settingsOpen -> {
-                    SettingsScreen(
-                        darkTheme = darkTheme,
-                        textColor = textColor,
-                        secondaryText = secondaryText,
-                        accent = accent,
-                        folderLabel = folderLabel,
-                        updateStatus = updateStatus,
-                        checkingUpdate = checkingUpdate,
-                        updateAvailable = updateAvailable,
+                settingsOpen -> SettingsScreen(
+                    darkTheme = darkTheme,
+                    textColor = textColor,
+                    secondaryText = secondaryText,
+                    accent = accent,
+                    folderLabel = folderLabel,
+                    updateStatus = updateStatus,
+                    checkingUpdate = checkingUpdate,
+                    updateAvailable = updateAvailable,
+                    onThemeChange = {
+                        darkTheme = it
+                        preferences.edit().putBoolean("dark_theme", it).apply()
+                    },
+                    onChooseFolder = onChooseFolder,
+                    onResetFolder = onResetFolder,
+                    onOpenEqualizer = { equalizerOpen = true },
+                    onCheckUpdates = { checkUpdates() },
+                    onOpenUpdate = {
+                        if (updateUrl.isNotBlank()) {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl))
+                            )
+                        }
+                    },
+                    onBack = { settingsOpen = false }
+                )
 
-                        onThemeChange = {
-                            darkTheme = it
-                            preferences.edit()
-                                .putBoolean("dark_theme", it)
-                                .apply()
-                        },
-
-                        onChooseFolder = onChooseFolder,
-                        onResetFolder = onResetFolder,
-                        onOpenEqualizer = {
-                            equalizerOpen = true
-                        },
-                        onCheckUpdates = { checkUpdates() },
-
-                        onOpenUpdate = {
-                            if (updateUrl.isNotBlank()) {
-                                context.startActivity(
-                                    Intent(
-                                        Intent.ACTION_VIEW,
-                                        Uri.parse(updateUrl)
-                                    )
-                                )
-                            }
-                        },
-
-                        onBack = { settingsOpen = false }
-                    )
-                }
-
-                playlistsOpen -> {
-                    PlaylistScreen(
-                        playlists = playlists,
-                        songs = songs,
-                        openedPlaylistId = openedPlaylistId,
-                        textColor = textColor,
-                        secondaryText = secondaryText,
-                        surface = surface,
-                        accent = accent,
-
-                        onBack = {
-                            if (openedPlaylistId != null) {
-                                openedPlaylistId = null
-                            } else {
-                                playlistsOpen = false
-                            }
-                        },
-
-                        onOpenPlaylist = { openedPlaylistId = it },
-                        onCreatePlaylist = onCreatePlaylist,
-                        onRenamePlaylist = onRenamePlaylist,
-
-                        onDeletePlaylist = {
-                            onDeletePlaylist(it)
-                            if (openedPlaylistId == it) {
-                                openedPlaylistId = null
-                            }
-                        },
-
-                        onAddSong = onAddSongToPlaylist,
-                        onRemoveSong = onRemoveSongFromPlaylist,
-                        onPlaySong = onPlayPlaylistSong
-                    )
-                }
-
-                else -> {
-                    MusicScreen(
-                        songs = songs,
-                        selectedSong = selectedSong,
-                        isPlaying = isPlaying,
-                        currentPosition = currentPosition,
-                        duration = duration,
-                        background = background,
-                        surface = surface,
-                        textColor = textColor,
-                        secondaryText = secondaryText,
-                        accent = accent,
-
-                        onSettings = { settingsOpen = true },
-
-                        onPlaylists = {
-                            playlistsOpen = true
+                playlistsOpen -> PlaylistScreen(
+                    playlists = playlists,
+                    songs = songs,
+                    openedPlaylistId = openedPlaylistId,
+                    textColor = textColor,
+                    secondaryText = secondaryText,
+                    surface = surface,
+                    accent = accent,
+                    onBack = {
+                        if (openedPlaylistId != null) {
                             openedPlaylistId = null
-                        },
+                        } else {
+                            playlistsOpen = false
+                        }
+                    },
+                    onOpenPlaylist = { openedPlaylistId = it },
+                    onCreatePlaylist = onCreatePlaylist,
+                    onRenamePlaylist = onRenamePlaylist,
+                    onDeletePlaylist = {
+                        onDeletePlaylist(it)
+                        if (openedPlaylistId == it) openedPlaylistId = null
+                    },
+                    onAddSong = onAddSongToPlaylist,
+                    onRemoveSong = onRemoveSongFromPlaylist,
+                    onPlaySong = onPlayPlaylistSong,
+                    onShuffle = onShuffle,
+                    shuffleEnabled = shuffleEnabled,
+                    repeatMode = repeatMode,
+                    onRepeat = onRepeat
+                )
 
-                        onPlay = onPlay,
-                        onToggle = onToggle,
-                        onNext = onNext,
-                        onPrevious = onPrevious,
-                        onSeek = onSeek,
-                        onProgress = onProgress
-                    )
-                }
+                else -> MusicScreen(
+                    songs = songs,
+                    selectedSong = selectedSong,
+                    isPlaying = isPlaying,
+                    currentPosition = currentPosition,
+                    duration = duration,
+                    background = background,
+                    surface = surface,
+                    textColor = textColor,
+                    secondaryText = secondaryText,
+                    accent = accent,
+                    shuffleEnabled = shuffleEnabled,
+                    repeatMode = repeatMode,
+                    onSettings = { settingsOpen = true },
+                    onPlaylists = {
+                        playlistsOpen = true
+                        openedPlaylistId = null
+                    },
+                    onPlay = onPlay,
+                    onToggle = onToggle,
+                    onNext = onNext,
+                    onPrevious = onPrevious,
+                    onShuffle = onShuffle,
+                    onRepeat = onRepeat,
+                    onSeek = onSeek,
+                    onProgress = onProgress
+                )
             }
         }
     }
 }
 
 // ============================================================
-// ЭКРАН МУЗЫКИ
+// СТРЕЛКА НАЗАД — РИСУЕТСЯ, А НЕ ОТОБРАЖАЕТСЯ ТЕКСТОМ
+// ============================================================
+
+@Composable
+fun BackArrow(
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier.size(26.dp)) {
+        val middle = size.height / 2f
+        val startX = size.width * 0.88f
+        val endX = size.width * 0.18f
+
+        drawLine(
+            color = color,
+            start = Offset(startX, middle),
+            end = Offset(endX, middle),
+            strokeWidth = 2.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(endX, middle),
+            end = Offset(size.width * 0.48f, size.height * 0.20f),
+            strokeWidth = 2.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(endX, middle),
+            end = Offset(size.width * 0.48f, size.height * 0.80f),
+            strokeWidth = 2.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+// ============================================================
+// ЭКРАН МУЗЫКИ С ГРУППИРОВКОЙ
 // ============================================================
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -999,15 +981,24 @@ fun MusicScreen(
     textColor: Color,
     secondaryText: Color,
     accent: Color,
+    shuffleEnabled: Boolean,
+    repeatMode: Int,
     onSettings: () -> Unit,
     onPlaylists: () -> Unit,
     onPlay: (Song) -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
+    onShuffle: () -> Unit,
+    onRepeat: () -> Unit,
     onSeek: (Long) -> Unit,
     onProgress: () -> Unit
 ) {
+    var selectedFolder by remember { mutableStateOf<String?>(null) }
+    var selectedArtist by remember { mutableStateOf<String?>(null) }
+    var selectedAlbum by remember { mutableStateOf<String?>(null) }
+    var specialCategory by remember { mutableStateOf<String?>(null) }
+
     LaunchedEffect(isPlaying, selectedSong) {
         while (isPlaying) {
             onProgress()
@@ -1016,16 +1007,51 @@ fun MusicScreen(
         onProgress()
     }
 
+    val normalSongs = songs.filter { !it.voice && !it.other }
+    val voiceSongs = songs.filter { it.voice }
+    val otherSongs = songs.filter { it.other }
+
+    val visibleSongs = when {
+        specialCategory == "voice" -> voiceSongs
+        specialCategory == "other" -> otherSongs
+        selectedAlbum != null -> normalSongs.filter {
+            it.folder == selectedFolder &&
+                it.artist == selectedArtist &&
+                it.album == selectedAlbum
+        }
+        selectedArtist != null -> normalSongs.filter {
+            it.folder == selectedFolder && it.artist == selectedArtist
+        }
+        selectedFolder != null -> normalSongs.filter {
+            it.folder == selectedFolder
+        }
+        else -> emptyList()
+    }
+
+    val pageTitle = when {
+        specialCategory == "voice" -> "Голосовые записи"
+        specialCategory == "other" -> "Другие аудиофайлы"
+        selectedAlbum != null -> selectedAlbum!!
+        selectedArtist != null -> selectedArtist!!
+        selectedFolder != null -> selectedFolder!!
+        else -> "Моя музыка"
+    }
+
+    fun goBack() {
+        when {
+            specialCategory != null -> specialCategory = null
+            selectedAlbum != null -> selectedAlbum = null
+            selectedArtist != null -> selectedArtist = null
+            selectedFolder != null -> selectedFolder = null
+        }
+    }
+
     Scaffold(
         containerColor = background,
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        "Light Music",
-                        color = textColor,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text("Light Music", color = textColor, fontWeight = FontWeight.Bold)
                 },
                 actions = {
                     TextButton(onClick = onPlaylists) {
@@ -1042,9 +1068,7 @@ fun MusicScreen(
         }
     ) { padding ->
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
+            Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(
                 start = 20.dp,
                 end = 20.dp,
@@ -1053,19 +1077,16 @@ fun MusicScreen(
         ) {
             item {
                 Spacer(Modifier.height(8.dp))
-
                 Text(
                     "СЕЙЧАС ИГРАЕТ",
                     color = secondaryText,
                     fontSize = 11.sp,
                     letterSpacing = 2.sp
                 )
-
                 Spacer(Modifier.height(10.dp))
 
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
+                    Modifier.fillMaxWidth()
                         .aspectRatio(1.15f)
                         .background(surface, RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center
@@ -1074,7 +1095,6 @@ fun MusicScreen(
                 }
 
                 Spacer(Modifier.height(16.dp))
-
                 Text(
                     selectedSong?.title ?: "Название песни",
                     color = textColor,
@@ -1083,13 +1103,11 @@ fun MusicScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-
                 Text(
                     selectedSong?.artist ?: "Исполнитель",
                     color = secondaryText,
                     fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    maxLines = 1
                 )
 
                 Slider(
@@ -1108,30 +1126,21 @@ fun MusicScreen(
                 )
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        formatTime(currentPosition),
-                        color = secondaryText,
-                        fontSize = 12.sp
-                    )
-                    Text(
-                        formatTime(duration),
-                        color = secondaryText,
-                        fontSize = 12.sp
-                    )
+                    Text(formatTime(currentPosition), color = secondaryText, fontSize = 12.sp)
+                    Text(formatTime(duration), color = secondaryText, fontSize = 12.sp)
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(onClick = onPrevious) {
                         Text("Пред.", color = textColor)
                     }
-                    Spacer(Modifier.width(20.dp))
                     TextButton(onClick = onToggle) {
                         Text(
                             if (isPlaying) "Ⅱ" else "▶",
@@ -1139,9 +1148,28 @@ fun MusicScreen(
                             fontSize = 32.sp
                         )
                     }
-                    Spacer(Modifier.width(20.dp))
                     TextButton(onClick = onNext) {
                         Text("След.", color = textColor)
+                    }
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    TextButton(onClick = onShuffle) {
+                        Text(
+                            if (shuffleEnabled) "🔀 Вкл." else "🔀 Перемешать",
+                            color = if (shuffleEnabled) accent else secondaryText
+                        )
+                    }
+                    TextButton(onClick = onRepeat) {
+                        val label = when (repeatMode) {
+                            Player.REPEAT_MODE_ONE -> "🔂 Одна песня"
+                            Player.REPEAT_MODE_ALL -> "🔁 Весь список"
+                            else -> "↻ Повтор выкл."
+                        }
+                        Text(label, color = if (repeatMode == 0) secondaryText else accent)
                     }
                 }
 
@@ -1149,13 +1177,29 @@ fun MusicScreen(
                 HorizontalDivider(color = surface)
                 Spacer(Modifier.height(14.dp))
 
-                Text(
-                    "МОЯ МУЗЫКА",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
-                Spacer(Modifier.height(4.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (
+                        selectedFolder != null ||
+                        selectedArtist != null ||
+                        selectedAlbum != null ||
+                        specialCategory != null
+                    ) {
+                        TextButton(onClick = { goBack() }) {
+                            BackArrow(textColor)
+                        }
+                    }
+
+                    Text(
+                        pageTitle.uppercase(),
+                        color = secondaryText,
+                        fontSize = 11.sp,
+                        letterSpacing = 2.sp
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
             }
 
             if (songs.isEmpty()) {
@@ -1166,48 +1210,195 @@ fun MusicScreen(
                         modifier = Modifier.padding(vertical = 18.dp)
                     )
                 }
-            } else {
-                itemsIndexed(
-                    songs,
-                    key = { index, song -> "${song.uri}-$index" }
-                ) { index, song ->
-                    Column {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onPlay(song) }
-                                .padding(vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "${index + 1}",
-                                color = secondaryText,
-                                modifier = Modifier.width(32.dp)
-                            )
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    song.title,
-                                    color = textColor,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    song.artist,
-                                    color = secondaryText,
-                                    fontSize = 12.sp,
-                                    maxLines = 1
-                                )
-                            }
-                            if (song == selectedSong) {
-                                Text("♫", color = accent, fontSize = 20.sp)
+            } else if (
+                selectedFolder == null &&
+                selectedArtist == null &&
+                selectedAlbum == null &&
+                specialCategory == null
+            ) {
+                item {
+                    LibraryGroup(
+                        title = "Папки с музыкой",
+                        subtitle = "${normalSongs.size} аудиозаписей",
+                        color = textColor,
+                        secondary = secondaryText,
+                        surface = surface
+                    ) {
+                        val folders = normalSongs.map { it.folder }.distinct().sorted()
+                        folders.forEach { folder ->
+                            LibraryRow(
+                                title = folder.substringAfterLast('/'),
+                                subtitle = "${normalSongs.count { it.folder == folder }} песен",
+                                textColor = textColor,
+                                secondaryText = secondaryText,
+                                surface = surface
+                            ) {
+                                selectedFolder = folder
                             }
                         }
-                        HorizontalDivider(color = surface)
                     }
+                }
+
+                if (voiceSongs.isNotEmpty()) {
+                    item {
+                        LibraryRow(
+                            "🎙 Голосовые записи",
+                            "${voiceSongs.size} файлов",
+                            textColor,
+                            secondaryText,
+                            surface
+                        ) {
+                            specialCategory = "voice"
+                        }
+                    }
+                }
+
+                if (otherSongs.isNotEmpty()) {
+                    item {
+                        LibraryRow(
+                            "Другие аудиофайлы",
+                            "${otherSongs.size} файлов",
+                            textColor,
+                            secondaryText,
+                            surface
+                        ) {
+                            specialCategory = "other"
+                        }
+                    }
+                }
+            } else if (selectedFolder != null && selectedArtist == null) {
+                val artists = visibleSongs.map { it.artist }.distinct().sorted()
+                if (artists.isEmpty()) {
+                    item { Text("В этой папке нет песен.", color = secondaryText) }
+                }
+                items(artists) { artist ->
+                    LibraryRow(
+                        artist,
+                        "${visibleSongs.count { it.artist == artist }} песен",
+                        textColor,
+                        secondaryText,
+                        surface
+                    ) {
+                        selectedArtist = artist
+                    }
+                }
+            } else if (selectedArtist != null && selectedAlbum == null) {
+                val albums = visibleSongs.map { it.album }.distinct().sorted()
+                items(albums) { album ->
+                    LibraryRow(
+                        album,
+                        "${visibleSongs.count { it.album == album }} песен",
+                        textColor,
+                        secondaryText,
+                        surface
+                    ) {
+                        selectedAlbum = album
+                    }
+                }
+            } else {
+                if (visibleSongs.isEmpty()) {
+                    item { Text("Здесь пока нет аудиофайлов.", color = secondaryText) }
+                }
+
+                itemsIndexed(
+                    visibleSongs,
+                    key = { index, song -> "${song.uri}-$index" }
+                ) { index, song ->
+                    SongRow(
+                        song = song,
+                        number = index + 1,
+                        selectedSong = selectedSong,
+                        textColor = textColor,
+                        secondaryText = secondaryText,
+                        surface = surface,
+                        onClick = { onPlay(song) }
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+fun LibraryGroup(
+    title: String,
+    subtitle: String,
+    color: Color,
+    secondary: Color,
+    surface: Color,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column {
+        Text(title, color = color, fontWeight = FontWeight.SemiBold)
+        Text(subtitle, color = secondary, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        content()
+    }
+}
+
+@Composable
+fun LibraryRow(
+    title: String,
+    subtitle: String,
+    textColor: Color,
+    secondaryText: Color,
+    surface: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .background(surface, RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(15.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = textColor, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = secondaryText, fontSize = 12.sp)
+        }
+        Text("›", color = textColor, fontSize = 25.sp)
+    }
+}
+
+@Composable
+fun SongRow(
+    song: Song,
+    number: Int,
+    selectedSong: Song?,
+    textColor: Color,
+    secondaryText: Color,
+    surface: Color,
+    onClick: () -> Unit
+) {
+    Column {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable { onClick() }
+                .padding(vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("$number", color = secondaryText, modifier = Modifier.width(32.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    song.title,
+                    color = textColor,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    song.artist,
+                    color = secondaryText,
+                    fontSize = 12.sp,
+                    maxLines = 1
+                )
+            }
+            if (song == selectedSong) {
+                Text("♫", color = textColor, fontSize = 20.sp)
+            }
+        }
+        HorizontalDivider(color = surface)
     }
 }
 
@@ -1232,7 +1423,11 @@ fun PlaylistScreen(
     onDeletePlaylist: (String) -> Unit,
     onAddSong: (String, Song) -> Unit,
     onRemoveSong: (String, Song) -> Unit,
-    onPlaySong: (Song, List<Song>) -> Unit
+    onPlaySong: (Song, List<Song>) -> Unit,
+    onShuffle: () -> Unit,
+    shuffleEnabled: Boolean,
+    repeatMode: Int,
+    onRepeat: () -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -1240,28 +1435,19 @@ fun PlaylistScreen(
     var playlistName by remember { mutableStateOf("") }
 
     val openedPlaylist = playlists.find { it.id == openedPlaylistId }
-    val playlistSongs = openedPlaylist?.songUris
-        ?.mapNotNull { uri ->
-            songs.find { it.uri.toString() == uri }
-        }
-        ?: emptyList()
+    val playlistSongs = openedPlaylist?.songUris?.mapNotNull { uri ->
+        songs.find { it.uri.toString() == uri }
+    } ?: emptyList()
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        openedPlaylist?.name ?: "Мои плейлисты",
-                        color = textColor
-                    )
+                    Text(openedPlaylist?.name ?: "Мои плейлисты", color = textColor)
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Text(
-                            "←",
-                            color = textColor,
-                            fontSize = 26.sp
-                        )
+                        BackArrow(textColor)
                     }
                 },
                 actions = {
@@ -1280,9 +1466,7 @@ fun PlaylistScreen(
         }
     ) { padding ->
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
+            Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(20.dp)
         ) {
             if (openedPlaylist == null) {
@@ -1309,32 +1493,15 @@ fun PlaylistScreen(
                 }
 
                 items(playlists, key = { it.id }) { playlist ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenPlaylist(playlist.id) }
-                            .background(
-                                surface,
-                                RoundedCornerShape(14.dp)
-                            )
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    LibraryRow(
+                        playlist.name,
+                        "${playlist.songUris.size} песен",
+                        textColor,
+                        secondaryText,
+                        surface
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                playlist.name,
-                                color = textColor,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                "${playlist.songUris.size} песен",
-                                color = secondaryText,
-                                fontSize = 12.sp
-                            )
-                        }
-                        Text("›", color = textColor, fontSize = 26.sp)
+                        onOpenPlaylist(playlist.id)
                     }
-                    Spacer(Modifier.height(10.dp))
                 }
             } else {
                 item {
@@ -1345,7 +1512,7 @@ fun PlaylistScreen(
                         Text("+ Добавить песни")
                     }
 
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
 
                     OutlinedButton(
                         onClick = { onDeletePlaylist(openedPlaylist.id) },
@@ -1354,19 +1521,39 @@ fun PlaylistScreen(
                         Text("Удалить плейлист")
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
 
                     if (playlistSongs.isNotEmpty()) {
                         Button(
                             onClick = {
-                                onPlaySong(
-                                    playlistSongs.first(),
-                                    playlistSongs
-                                )
+                                onPlaySong(playlistSongs.first(), playlistSongs)
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("▶ Воспроизвести плейлист")
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onShuffle()
+                                onPlaySong(playlistSongs.random(), playlistSongs)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (shuffleEnabled) "🔀 Перемешивание включено" else "🔀 Перемешать плейлист")
+                        }
+
+                        OutlinedButton(
+                            onClick = onRepeat,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                when (repeatMode) {
+                                    Player.REPEAT_MODE_ONE -> "🔂 Повтор одной песни"
+                                    Player.REPEAT_MODE_ALL -> "🔁 Повтор плейлиста"
+                                    else -> "↻ Повтор выключен"
+                                }
+                            )
                         }
                         Spacer(Modifier.height(12.dp))
                     }
@@ -1386,17 +1573,13 @@ fun PlaylistScreen(
                     key = { index, song -> "${song.uri}-$index" }
                 ) { _, song ->
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 10.dp),
+                        Modifier.fillMaxWidth().padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable {
-                                    onPlaySong(song, playlistSongs)
-                                }
+                            Modifier.weight(1f).clickable {
+                                onPlaySong(song, playlistSongs)
+                            }
                         ) {
                             Text(
                                 song.title,
@@ -1405,18 +1588,12 @@ fun PlaylistScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                song.artist,
-                                color = secondaryText,
-                                fontSize = 12.sp
-                            )
+                            Text(song.artist, color = secondaryText, fontSize = 12.sp)
                         }
 
-                        TextButton(
-                            onClick = {
-                                onRemoveSong(openedPlaylist.id, song)
-                            }
-                        ) {
+                        TextButton(onClick = {
+                            onRemoveSong(openedPlaylist.id, song)
+                        }) {
                             Text("Убрать", color = textColor)
                         }
                     }
@@ -1439,17 +1616,13 @@ fun PlaylistScreen(
                 )
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        val name = playlistName.trim()
-                        if (name.isNotEmpty()) {
-                            onCreatePlaylist(name)
-                            showCreateDialog = false
-                        }
+                TextButton(onClick = {
+                    val name = playlistName.trim()
+                    if (name.isNotEmpty()) {
+                        onCreatePlaylist(name)
+                        showCreateDialog = false
                     }
-                ) {
-                    Text("Создать")
-                }
+                }) { Text("Создать") }
             },
             dismissButton = {
                 TextButton(onClick = { showCreateDialog = false }) {
@@ -1472,17 +1645,13 @@ fun PlaylistScreen(
                 )
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        val name = playlistName.trim()
-                        if (name.isNotEmpty()) {
-                            onRenamePlaylist(openedPlaylist.id, name)
-                            showRenameDialog = false
-                        }
+                TextButton(onClick = {
+                    val name = playlistName.trim()
+                    if (name.isNotEmpty()) {
+                        onRenamePlaylist(openedPlaylist.id, name)
+                        showRenameDialog = false
                     }
-                ) {
-                    Text("Сохранить")
-                }
+                }) { Text("Сохранить") }
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) {
@@ -1497,9 +1666,7 @@ fun PlaylistScreen(
             onDismissRequest = { showAddSongsDialog = false },
             title = { Text("Добавить песни") },
             text = {
-                LazyColumn(
-                    modifier = Modifier.heightIn(max = 400.dp)
-                ) {
+                LazyColumn(Modifier.heightIn(max = 400.dp)) {
                     items(
                         songs.filter {
                             it.uri.toString() !in openedPlaylist.songUris
@@ -1507,14 +1674,10 @@ fun PlaylistScreen(
                         key = { it.uri.toString() }
                     ) { song ->
                         TextButton(
-                            onClick = {
-                                onAddSong(openedPlaylist.id, song)
-                            },
+                            onClick = { onAddSong(openedPlaylist.id, song) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            Column(Modifier.fillMaxWidth()) {
                                 Text(
                                     song.title,
                                     color = textColor,
@@ -1563,10 +1726,8 @@ fun SettingsScreen(
     onOpenUpdate: () -> Unit,
     onBack: () -> Unit
 ) {
-    val background =
-        if (darkTheme) Color(0xFF121212) else Color.White
-    val surface =
-        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
+    val background = if (darkTheme) Color(0xFF121212) else Color.White
+    val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
 
     Scaffold(
         containerColor = background,
@@ -1575,11 +1736,7 @@ fun SettingsScreen(
                 title = { Text("Настройки", color = textColor) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Text(
-                            "←",
-                            color = textColor,
-                            fontSize = 26.sp
-                        )
+                        BackArrow(textColor)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1589,9 +1746,7 @@ fun SettingsScreen(
         }
     ) { padding ->
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
+            Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(20.dp)
         ) {
             item {
@@ -1601,74 +1756,45 @@ fun SettingsScreen(
                     fontSize = 11.sp,
                     letterSpacing = 2.sp
                 )
-
                 Spacer(Modifier.height(12.dp))
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
+                    Modifier.fillMaxWidth()
                         .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            "Тёмная тема",
-                            color = textColor,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Text("Тёмная тема", color = textColor)
                         Text(
                             if (darkTheme) "Включена" else "Выключена",
                             color = secondaryText,
                             fontSize = 12.sp
                         )
                     }
-                    Switch(
-                        checked = darkTheme,
-                        onCheckedChange = onThemeChange
-                    )
+                    Switch(checked = darkTheme, onCheckedChange = onThemeChange)
                 }
 
                 Spacer(Modifier.height(24.dp))
-
-                Text(
-                    "ЦВЕТ",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
-
+                Text("ЦВЕТ", color = secondaryText, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
+                    Modifier.fillMaxWidth()
                         .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
-                        Modifier
-                            .size(22.dp)
+                        Modifier.size(22.dp)
                             .background(accent, RoundedCornerShape(50))
                     )
                     Spacer(Modifier.width(12.dp))
-                    Text(
-                        "Монохромный",
-                        color = textColor,
-                        fontWeight = FontWeight.Medium
-                    )
+                    Text("Монохромный", color = textColor)
                 }
 
                 Spacer(Modifier.height(24.dp))
-
-                Text(
-                    "ЗВУК",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
-
+                Text("ЗВУК", color = secondaryText, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
 
                 Button(
@@ -1679,40 +1805,26 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(24.dp))
-
-                Text(
-                    "ПАПКА С МУЗЫКОЙ",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
-
+                Text("ПАПКА С МУЗЫКОЙ", color = secondaryText, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
 
                 Column(
-                    Modifier
-                        .fillMaxWidth()
+                    Modifier.fillMaxWidth()
                         .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp)
                 ) {
-                    Text(
-                        "Источник музыки",
-                        color = textColor,
-                        fontWeight = FontWeight.Medium
-                    )
+                    Text("Источник музыки", color = textColor)
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        folderLabel,
-                        color = secondaryText,
-                        fontSize = 12.sp
-                    )
+                    Text(folderLabel, color = secondaryText, fontSize = 12.sp)
                     Spacer(Modifier.height(12.dp))
+
                     Button(
                         onClick = onChooseFolder,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Выбрать папку")
                     }
+
                     OutlinedButton(
                         onClick = onResetFolder,
                         modifier = Modifier.fillMaxWidth()
@@ -1722,44 +1834,27 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(24.dp))
-
-                Text(
-                    "ОБНОВЛЕНИЯ",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
-
+                Text("ОБНОВЛЕНИЯ", color = secondaryText, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
 
                 Column(
-                    Modifier
-                        .fillMaxWidth()
+                    Modifier.fillMaxWidth()
                         .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp)
                 ) {
-                    Text(
-                        "Light Music",
-                        color = textColor,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text("Light Music", color = textColor, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
-                    Text(
-                        updateStatus,
-                        color = secondaryText,
-                        fontSize = 13.sp
-                    )
+                    Text(updateStatus, color = secondaryText, fontSize = 13.sp)
                     Spacer(Modifier.height(12.dp))
+
                     Button(
                         onClick = onCheckUpdates,
                         enabled = !checkingUpdate,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            if (checkingUpdate) "Проверяем..."
-                            else "Проверить обновления"
-                        )
+                        Text(if (checkingUpdate) "Проверяем..." else "Проверить обновления")
                     }
+
                     if (updateAvailable) {
                         OutlinedButton(
                             onClick = onOpenUpdate,
@@ -1771,7 +1866,6 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(20.dp))
-
                 Text(
                     "Минимализм в каждой детали.",
                     color = secondaryText,
@@ -1783,7 +1877,7 @@ fun SettingsScreen(
 }
 
 // ============================================================
-// ЭКРАН ЭКВАЛАЙЗЕРА
+// ЭКВАЛАЙЗЕР
 // ============================================================
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1801,34 +1895,19 @@ fun EqualizerScreen(
     onBandChange: (Int, Int) -> Unit,
     onBack: () -> Unit
 ) {
-    val background =
-        if (darkTheme) Color(0xFF121212) else Color.White
-
-    val surface =
-        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
-
-    val textColor =
-        if (darkTheme) Color.White else Color(0xFF171717)
-
-    val secondaryText =
-        if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
-
-    val accent = textColor
+    val background = if (darkTheme) Color(0xFF121212) else Color.White
+    val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
+    val textColor = if (darkTheme) Color.White else Color(0xFF171717)
+    val secondaryText = if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
 
     Scaffold(
         containerColor = background,
         topBar = {
             TopAppBar(
-                title = {
-                    Text("Эквалайзер", color = textColor)
-                },
+                title = { Text("Эквалайзер", color = textColor) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Text(
-                            "←",
-                            color = textColor,
-                            fontSize = 26.sp
-                        )
+                        BackArrow(textColor)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1837,49 +1916,26 @@ fun EqualizerScreen(
             )
         }
     ) { padding ->
-
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
+            Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(20.dp)
         ) {
             item {
                 Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(
-                            surface,
-                            RoundedCornerShape(14.dp)
-                        )
+                    Modifier.fillMaxWidth()
+                        .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp)
                 ) {
-                    Text(
-                        "Состояние",
-                        color = textColor,
-                        fontWeight = FontWeight.Bold
-                    )
-
+                    Text("Состояние", color = textColor, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(5.dp))
-
-                    Text(
-                        status,
-                        color = secondaryText,
-                        fontSize = 13.sp
-                    )
-
+                    Text(status, color = secondaryText, fontSize = 13.sp)
                     Spacer(Modifier.height(12.dp))
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            "Эквалайзер",
-                            color = textColor,
-                            modifier = Modifier.weight(1f)
-                        )
-
+                        Text("Эквалайзер", color = textColor, modifier = Modifier.weight(1f))
                         Switch(
                             checked = enabled,
                             onCheckedChange = onEnabledChange,
@@ -1889,14 +1945,7 @@ fun EqualizerScreen(
                 }
 
                 Spacer(Modifier.height(20.dp))
-
-                Text(
-                    "ЧАСТОТЫ",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
-
+                Text("ЧАСТОТЫ", color = secondaryText, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
             }
 
@@ -1909,60 +1958,38 @@ fun EqualizerScreen(
                 }
             } else {
                 itemsIndexed(levels) { index, level ->
-
-                    val frequency =
-                        frequencies.getOrNull(index) ?: 0
-
-                    val frequencyLabel = when {
-                        frequency >= 1_000_000 ->
-                            "${frequency / 1_000_000} кГц"
-
-                        else ->
-                            "${frequency / 1000} Гц"
+                    val frequency = frequencies.getOrNull(index) ?: 0
+                    val label = if (frequency >= 1_000_000) {
+                        "${frequency / 1_000_000} кГц"
+                    } else {
+                        "${frequency / 1000} Гц"
                     }
 
                     Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(
-                                surface,
-                                RoundedCornerShape(14.dp)
-                            )
+                        Modifier.fillMaxWidth()
+                            .background(surface, RoundedCornerShape(14.dp))
                             .padding(14.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement =
-                                Arrangement.SpaceBetween
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                frequencyLabel,
-                                color = textColor,
-                                fontWeight = FontWeight.Medium
-                            )
-
-                            Text(
-                                "%.1f дБ".format(level / 100f),
-                                color = secondaryText
-                            )
+                            Text(label, color = textColor, fontWeight = FontWeight.Medium)
+                            Text("%.1f дБ".format(level / 100f), color = secondaryText)
                         }
 
                         Slider(
                             value = level.toFloat(),
-                            onValueChange = {
-                                onBandChange(index, it.toInt())
-                            },
-                            valueRange = minLevel.toFloat()..
-                                maxLevel.toFloat(),
+                            onValueChange = { onBandChange(index, it.toInt()) },
+                            valueRange = minLevel.toFloat()..maxLevel.toFloat(),
                             enabled = enabled,
                             colors = SliderDefaults.colors(
-                                thumbColor = accent,
-                                activeTrackColor = accent,
+                                thumbColor = textColor,
+                                activeTrackColor = textColor,
                                 inactiveTrackColor = background
                             )
                         )
                     }
-
                     Spacer(Modifier.height(10.dp))
                 }
             }
@@ -1974,57 +2001,50 @@ fun EqualizerScreen(
 // ОБНОВЛЕНИЯ
 // ============================================================
 
-suspend fun fetchLatestUpdate(
-    context: Context
-): UpdateInfo = withContext(Dispatchers.IO) {
-    val connection = URL(
-        "https://api.github.com/repos/RemVan/Light-Music/releases/latest"
-    ).openConnection() as HttpURLConnection
+suspend fun fetchLatestUpdate(context: Context): UpdateInfo =
+    withContext(Dispatchers.IO) {
+        val connection = URL(
+            "https://api.github.com/repos/RemVan/Light-Music/releases/latest"
+        ).openConnection() as HttpURLConnection
 
-    try {
-        connection.requestMethod = "GET"
-        connection.connectTimeout = 10000
-        connection.readTimeout = 10000
+        try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 10000
+            connection.readTimeout = 10000
+            connection.setRequestProperty(
+                "Accept",
+                "application/vnd.github+json"
+            )
+            connection.setRequestProperty(
+                "User-Agent",
+                "LightMusic-Android"
+            )
 
-        connection.setRequestProperty(
-            "Accept",
-            "application/vnd.github+json"
-        )
-        connection.setRequestProperty(
-            "User-Agent",
-            "LightMusic-Android"
-        )
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                throw IllegalStateException("Ошибка GitHub")
+            }
 
-        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-            throw IllegalStateException("Ошибка GitHub")
-        }
+            val response = connection.inputStream.bufferedReader().use {
+                it.readText()
+            }
 
-        val response = connection.inputStream
-            .bufferedReader()
-            .use { it.readText() }
+            val json = JSONObject(response)
+            val latestVersion = json.getString("tag_name").removePrefix("v")
+            val releaseUrl = json.getString("html_url")
 
-        val json = JSONObject(response)
-        val latestVersion =
-            json.getString("tag_name").removePrefix("v")
-        val releaseUrl = json.getString("html_url")
-
-        val installedVersion =
-            context.packageManager
+            val installedVersion = context.packageManager
                 .getPackageInfo(context.packageName, 0)
                 .versionName ?: "0.2.0"
 
-        UpdateInfo(
-            available = compareVersions(
-                latestVersion,
-                installedVersion
-            ) > 0,
-            version = latestVersion,
-            releaseUrl = releaseUrl
-        )
-    } finally {
-        connection.disconnect()
+            UpdateInfo(
+                available = compareVersions(latestVersion, installedVersion) > 0,
+                version = latestVersion,
+                releaseUrl = releaseUrl
+            )
+        } finally {
+            connection.disconnect()
+        }
     }
-}
 
 fun compareVersions(first: String, second: String): Int {
     val a = first.split(".").map { it.toIntOrNull() ?: 0 }
@@ -2041,7 +2061,5 @@ fun compareVersions(first: String, second: String): Int {
 
 fun formatTime(milliseconds: Long): String {
     val totalSeconds = milliseconds / 1000
-    val minutes = totalSeconds / 60
-    val seconds = totalSeconds % 60
-    return "%d:%02d".format(minutes, seconds)
+    return "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
 }
