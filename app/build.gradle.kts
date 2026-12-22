@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val jamendoClientId = providers.gradleProperty("JAMENDO_CLIENT_ID")
+    .orElse(providers.environmentVariable("JAMENDO_CLIENT_ID"))
+    .getOrElse("")
+
 android {
     namespace = "com.lightmusic"
     compileSdk = 35
@@ -29,6 +33,16 @@ android {
         targetSdk = 35
         versionCode = 6
         versionName = "5.0.2"
+
+        buildConfigField(
+            "String",
+            "JAMENDO_CLIENT_ID",
+            "\"$jamendoClientId\""
+        )
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {
