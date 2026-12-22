@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -927,7 +928,7 @@ fun LightMusicApp(
 }
 
 // ============================================================
-// СТРЕЛКА НАЗАД — РИСУЕТСЯ, А НЕ ОТОБРАЖАЕТСЯ ТЕКСТОМ
+// СТРЕЛКА НАЗАД
 // ============================================================
 
 @Composable
@@ -961,6 +962,102 @@ fun BackArrow(
             strokeWidth = 2.5.dp.toPx(),
             cap = StrokeCap.Round
         )
+    }
+}
+
+// ============================================================
+// ЗНАЧКИ УПРАВЛЕНИЯ ПЛЕЕРОМ
+// ============================================================
+
+@Composable
+fun PlayerIcon(
+    type: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier.size(26.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = 2.dp.toPx()
+
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+            drawLine(
+                color = color,
+                start = Offset(x1 * w, y1 * h),
+                end = Offset(x2 * w, y2 * h),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
+        }
+
+        fun triangle(x: Float, y: Float, direction: Int) {
+            val path = Path()
+
+            if (direction > 0) {
+                path.moveTo(x * w, y * h)
+                path.lineTo((x - 0.22f) * w, (y - 0.18f) * h)
+                path.lineTo((x - 0.22f) * w, (y + 0.18f) * h)
+            } else {
+                path.moveTo(x * w, y * h)
+                path.lineTo((x + 0.22f) * w, (y - 0.18f) * h)
+                path.lineTo((x + 0.22f) * w, (y + 0.18f) * h)
+            }
+
+            path.close()
+            drawPath(path, color)
+        }
+
+        when (type) {
+            "previous" -> {
+                line(0.20f, 0.20f, 0.20f, 0.80f)
+                triangle(0.48f, 0.50f, -1)
+                triangle(0.82f, 0.50f, -1)
+            }
+
+            "next" -> {
+                line(0.80f, 0.20f, 0.80f, 0.80f)
+                triangle(0.52f, 0.50f, 1)
+                triangle(0.18f, 0.50f, 1)
+            }
+
+            "shuffle" -> {
+                line(0.12f, 0.28f, 0.30f, 0.28f)
+                line(0.30f, 0.28f, 0.70f, 0.72f)
+                line(0.70f, 0.72f, 0.88f, 0.72f)
+                line(0.72f, 0.55f, 0.88f, 0.72f)
+                line(0.72f, 0.89f, 0.88f, 0.72f)
+
+                line(0.12f, 0.72f, 0.30f, 0.72f)
+                line(0.30f, 0.72f, 0.70f, 0.28f)
+                line(0.70f, 0.28f, 0.88f, 0.28f)
+                line(0.72f, 0.11f, 0.88f, 0.28f)
+                line(0.72f, 0.45f, 0.88f, 0.28f)
+            }
+
+            "repeat", "repeat_one" -> {
+                line(0.75f, 0.25f, 0.25f, 0.25f)
+                line(0.25f, 0.25f, 0.25f, 0.75f)
+                line(0.25f, 0.75f, 0.75f, 0.75f)
+                line(0.75f, 0.75f, 0.75f, 0.25f)
+
+                line(0.60f, 0.10f, 0.75f, 0.25f)
+                line(0.60f, 0.40f, 0.75f, 0.25f)
+                line(0.40f, 0.60f, 0.25f, 0.75f)
+                line(0.40f, 0.90f, 0.25f, 0.75f)
+
+                if (type == "repeat_one") {
+                    line(0.50f, 0.38f, 0.50f, 0.62f)
+                    line(0.44f, 0.43f, 0.50f, 0.38f)
+                }
+            }
+
+            "play" -> triangle(0.78f, 0.50f, 1)
+
+            "pause" -> {
+                line(0.38f, 0.22f, 0.38f, 0.78f)
+                line(0.64f, 0.22f, 0.64f, 0.78f)
+            }
+        }
     }
 }
 
@@ -1133,43 +1230,52 @@ fun MusicScreen(
                     Text(formatTime(duration), color = secondaryText, fontSize = 12.sp)
                 }
 
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(onClick = onPrevious) {
-                        Text("Пред.", color = textColor)
-                    }
-                    TextButton(onClick = onToggle) {
-                        Text(
-                            if (isPlaying) "Ⅱ" else "▶",
-                            color = accent,
-                            fontSize = 32.sp
-                        )
-                    }
-                    TextButton(onClick = onNext) {
-                        Text("След.", color = textColor)
-                    }
-                }
+                // КНОПКИ ПЛЕЕРА: ПЕРЕМЕШИВАНИЕ, ПРЕДЫДУЩАЯ,
+                // ВОСПРОИЗВЕДЕНИЕ, СЛЕДУЮЩАЯ, ПОВТОР
 
                 Row(
                     Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = onShuffle) {
-                        Text(
-                            if (shuffleEnabled) "🔀 Вкл." else "🔀 Перемешать",
-                            color = if (shuffleEnabled) accent else secondaryText
+                    IconButton(onClick = onShuffle) {
+                        PlayerIcon(
+                            "shuffle",
+                            if (shuffleEnabled) accent else secondaryText
                         )
                     }
-                    TextButton(onClick = onRepeat) {
-                        val label = when (repeatMode) {
-                            Player.REPEAT_MODE_ONE -> "🔂 Одна песня"
-                            Player.REPEAT_MODE_ALL -> "🔁 Весь список"
-                            else -> "↻ Повтор выкл."
-                        }
-                        Text(label, color = if (repeatMode == 0) secondaryText else accent)
+
+                    IconButton(onClick = onPrevious) {
+                        PlayerIcon("previous", textColor)
+                    }
+
+                    IconButton(
+                        onClick = onToggle,
+                        modifier = Modifier.size(60.dp)
+                    ) {
+                        PlayerIcon(
+                            if (isPlaying) "pause" else "play",
+                            accent,
+                            Modifier.size(34.dp)
+                        )
+                    }
+
+                    IconButton(onClick = onNext) {
+                        PlayerIcon("next", textColor)
+                    }
+
+                    IconButton(onClick = onRepeat) {
+                        PlayerIcon(
+                            when (repeatMode) {
+                                Player.REPEAT_MODE_ONE -> "repeat_one"
+                                else -> "repeat"
+                            },
+                            if (repeatMode == Player.REPEAT_MODE_OFF) {
+                                secondaryText
+                            } else {
+                                accent
+                            }
+                        )
                     }
                 }
 
@@ -1533,28 +1639,43 @@ fun PlaylistScreen(
                             Text("▶ Воспроизвести плейлист")
                         }
 
-                        OutlinedButton(
-                            onClick = {
-                                onShuffle()
-                                onPlaySong(playlistSongs.random(), playlistSongs)
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                        // ЗНАЧКИ ПЕРЕМЕШИВАНИЯ И ПОВТОРА
+
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(if (shuffleEnabled) "🔀 Перемешивание включено" else "🔀 Перемешать плейлист")
+                            IconButton(
+                                onClick = {
+                                    onShuffle()
+                                    onPlaySong(
+                                        playlistSongs.random(),
+                                        playlistSongs
+                                    )
+                                }
+                            ) {
+                                PlayerIcon(
+                                    "shuffle",
+                                    if (shuffleEnabled) accent else secondaryText
+                                )
+                            }
+
+                            IconButton(onClick = onRepeat) {
+                                PlayerIcon(
+                                    when (repeatMode) {
+                                        Player.REPEAT_MODE_ONE -> "repeat_one"
+                                        else -> "repeat"
+                                    },
+                                    if (repeatMode == Player.REPEAT_MODE_OFF) {
+                                        secondaryText
+                                    } else {
+                                        accent
+                                    }
+                                )
+                            }
                         }
 
-                        OutlinedButton(
-                            onClick = onRepeat,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                when (repeatMode) {
-                                    Player.REPEAT_MODE_ONE -> "🔂 Повтор одной песни"
-                                    Player.REPEAT_MODE_ALL -> "🔁 Повтор плейлиста"
-                                    else -> "↻ Повтор выключен"
-                                }
-                            )
-                        }
                         Spacer(Modifier.height(12.dp))
                     }
                 }
