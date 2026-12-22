@@ -31,8 +31,8 @@ android {
         applicationId = "com.lightmusic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "5.1.4"
+        versionCode = 11
+        versionName = "5.4.0"
 
         buildConfigField(
             "String",
