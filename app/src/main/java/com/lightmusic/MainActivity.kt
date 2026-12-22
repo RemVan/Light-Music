@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.ClipData
 import android.content.pm.PackageManager
 import android.media.audiofx.Equalizer
 import android.net.Uri
@@ -11,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -49,8 +52,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.UUID
 
 data class Song(
@@ -72,7 +78,10 @@ data class Playlist(
 data class UpdateInfo(
     val available: Boolean,
     val version: String,
-    val releaseUrl: String
+    val releaseUrl: String,
+    val apkUrl: String = "",
+    val apkSize: Long = 0L,
+    val apkDigest: String = ""
 )
 
 @OptIn(UnstableApi::class)
@@ -104,6 +113,14 @@ class MainActivity : ComponentActivity() {
 
     private var shuffleEnabled by mutableStateOf(false)
     private var repeatMode by mutableIntStateOf(Player.REPEAT_MODE_OFF)
+
+    // Состояние загрузки обновления
+    private var updateDownloadStatus by mutableStateOf("")
+    private var updateDownloadProgress by mutableFloatStateOf(0f)
+    private var updateDownloading by mutableStateOf(false)
+
+    private var pendingInstallFile: File? = null
+    private var awaitingInstallPermission = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -153,10 +170,7 @@ class MainActivity : ComponentActivity() {
                 currentPosition = player.currentPosition.coerceAtLeast(0L)
             }
 
-            override fun onMediaItemTransition(
-                mediaItem: MediaItem?,
-                reason: Int
-            ) {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 val uri = mediaItem?.localConfiguration?.uri
                 selectedSong = currentQueue.find { it.uri == uri }
                 currentPosition = 0L
@@ -215,15 +229,21 @@ class MainActivity : ComponentActivity() {
                 equalizerBandLevels = equalizerBandLevels.toList(),
                 equalizerBandFrequencies = equalizerBandFrequencies.toList(),
 
+                updateDownloadStatus = updateDownloadStatus,
+                updateDownloadProgress = updateDownloadProgress,
+                updateDownloading = updateDownloading,
+
+                onDownloadUpdate = { url, size, digest ->
+                    downloadAndInstallUpdate(url, size, digest)
+                },
+
                 onEqualizerEnabled = { changeEqualizerEnabled(it) },
                 onEqualizerBandChange = { index, level ->
                     setEqualizerBandLevel(index, level)
                 },
 
                 onPlay = { playSong(it, songs.toList()) },
-                onPlayPlaylistSong = { song, queue ->
-                    playSong(song, queue)
-                },
+                onPlayPlaylistSong = { song, queue -> playSong(song, queue) },
                 onToggle = { togglePlayback() },
                 onNext = { changeSong(1) },
                 onPrevious = { changeSong(-1) },
@@ -244,11 +264,7 @@ class MainActivity : ComponentActivity() {
 
                 onCreatePlaylist = { name ->
                     playlists.add(
-                        Playlist(
-                            UUID.randomUUID().toString(),
-                            name,
-                            emptyList()
-                        )
+                        Playlist(UUID.randomUUID().toString(), name, emptyList())
                     )
                     savePlaylists()
                 },
@@ -290,7 +306,221 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+
+        if (awaitingInstallPermission) {
+            awaitingInstallPermission = false
+
+            val file = pendingInstallFile
+            if (file != null && packageManager.canRequestPackageInstalls()) {
+                pendingInstallFile = null
+                installDownloadedApk(file)
+            } else {
+                updateDownloadStatus =
+                    "Разрешение на установку не предоставлено"
+            }
+        }
+    }
+
+    // ========================================================
+    // ЗАГРУЗКА И УСТАНОВКА ОБНОВЛЕНИЯ
+    // ========================================================
+
+    private fun downloadAndInstallUpdate(
+        apkUrl: String,
+        expectedSize: Long,
+        expectedDigest: String
+    ) {
+        if (updateDownloading) return
+
+        lifecycleScope.launch {
+            updateDownloading = true
+            updateDownloadProgress = 0f
+            updateDownloadStatus = "Подготовка загрузки..."
+
+            try {
+                val apkFile = withContext(Dispatchers.IO) {
+                    val connection = URL(apkUrl).openConnection()
+                        as HttpURLConnection
+
+                    connection.requestMethod = "GET"
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 30000
+                    connection.instanceFollowRedirects = true
+                    connection.setRequestProperty(
+                        "User-Agent",
+                        "LightMusic-Android"
+                    )
+
+                    try {
+                        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                            throw IllegalStateException(
+                                "Не удалось скачать APK: HTTP ${connection.responseCode}"
+                            )
+                        }
+
+                        val totalSize = if (expectedSize > 0L) {
+                            expectedSize
+                        } else {
+                            connection.contentLengthLong
+                        }
+
+                        val tempFile = File(cacheDir, "app-release.apk.part")
+                        val finalFile = File(cacheDir, "app-release.apk")
+
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var downloaded = 0L
+                        var lastProgressUpdate = 0L
+
+                        connection.inputStream.use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                val buffer = ByteArray(64 * 1024)
+
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count == -1) break
+
+                                    output.write(buffer, 0, count)
+                                    digest.update(buffer, 0, count)
+                                    downloaded += count
+
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastProgressUpdate >= 300) {
+                                        lastProgressUpdate = now
+
+                                        val progress = if (totalSize > 0L) {
+                                            downloaded.toFloat() / totalSize
+                                        } else {
+                                            0f
+                                        }
+
+                                        withContext(Dispatchers.Main) {
+                                            updateDownloadProgress =
+                                                progress.coerceIn(0f, 1f)
+
+                                            updateDownloadStatus =
+                                                if (totalSize > 0L) {
+                                                    "Загрузка: ${downloaded / 1024} КБ из ${totalSize / 1024} КБ"
+                                                } else {
+                                                    "Загружено: ${downloaded / 1024} КБ"
+                                                }
+                                        }
+                                    }
+                                }
+
+                                output.fd.sync()
+                            }
+                        }
+
+                        if (expectedSize > 0L && downloaded != expectedSize) {
+                            tempFile.delete()
+                            throw IllegalStateException(
+                                "Размер APK не совпадает с размером релиза"
+                            )
+                        }
+
+                        val actualDigest = digest.digest().joinToString("") {
+                            "%02x".format(it)
+                        }
+
+                        val normalizedExpectedDigest = expectedDigest
+                            .removePrefix("sha256:")
+                            .trim()
+                            .lowercase()
+
+                        if (
+                            normalizedExpectedDigest.isNotBlank() &&
+                            actualDigest != normalizedExpectedDigest
+                        ) {
+                            tempFile.delete()
+                            throw IllegalStateException(
+                                "Проверка SHA-256 не пройдена"
+                            )
+                        }
+
+                        if (finalFile.exists()) finalFile.delete()
+
+                        if (!tempFile.renameTo(finalFile)) {
+                            tempFile.copyTo(finalFile, overwrite = true)
+                            tempFile.delete()
+                        }
+
+                        finalFile
+                    } finally {
+                        connection.disconnect()
+                    }
+                }
+
+                updateDownloadProgress = 1f
+                updateDownloadStatus = "Загрузка завершена. Подготовка установки..."
+                installDownloadedApk(apkFile)
+
+            } catch (e: Exception) {
+                updateDownloadStatus =
+                    "Ошибка загрузки: ${e.message ?: "неизвестная ошибка"}"
+            } finally {
+                updateDownloading = false
+            }
+        }
+    }
+
+    private fun installDownloadedApk(file: File) {
+        if (!file.exists() || file.length() == 0L) {
+            updateDownloadStatus = "Файл обновления не найден или пуст"
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            pendingInstallFile = file
+            awaitingInstallPermission = true
+
+            updateDownloadStatus =
+                "Разреши установку приложений для Light Music"
+
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            return
+        }
+
+        try {
+            val apkUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file
+            )
+
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(
+                    apkUri,
+                    "application/vnd.android.package-archive"
+                )
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newUri(
+                    contentResolver,
+                    "Обновление Light Music",
+                    apkUri
+                )
+            }
+
+            startActivity(installIntent)
+            updateDownloadStatus = "Открылся установщик Android"
+
+        } catch (e: Exception) {
+            updateDownloadStatus =
+                "Не удалось открыть установщик: ${e.message ?: "ошибка"}"
+        }
+    }
+
+    // ========================================================
     // ЭКВАЛАЙЗЕР
+    // ========================================================
 
     private fun attachEqualizer(audioSessionId: Int) {
         if (audioSessionId <= 0) return
@@ -365,7 +595,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ========================================================
     // ПЛЕЙЛИСТЫ
+    // ========================================================
 
     private fun loadPlaylists() {
         val saved = getSharedPreferences(
@@ -421,7 +653,9 @@ class MainActivity : ComponentActivity() {
             .apply()
     }
 
+    // ========================================================
     // ЗАГРУЗКА МУЗЫКИ
+    // ========================================================
 
     private fun requestAudioPermission() {
         val permission = if (Build.VERSION.SDK_INT >= 33) {
@@ -476,12 +710,8 @@ class MainActivity : ComponentActivity() {
                     val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                     val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                     val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                    val pathCol = cursor.getColumnIndex(
-                        MediaStore.Audio.Media.RELATIVE_PATH
-                    )
-                    val musicCol = cursor.getColumnIndex(
-                        MediaStore.Audio.Media.IS_MUSIC
-                    )
+                    val pathCol = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                    val musicCol = cursor.getColumnIndex(MediaStore.Audio.Media.IS_MUSIC)
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
@@ -500,8 +730,7 @@ class MainActivity : ComponentActivity() {
 
                         val isMusic = musicCol < 0 || cursor.getInt(musicCol) != 0
                         val voice = isVoiceFile(title, path)
-                        val folder = path.trim('/')
-                            .ifBlank { "Без папки" }
+                        val folder = path.trim('/').ifBlank { "Без папки" }
 
                         found.add(
                             Song(
@@ -633,7 +862,9 @@ class MainActivity : ComponentActivity() {
         requestAudioPermission()
     }
 
+    // ========================================================
     // ПЛЕЕР, ПЕРЕМЕШИВАНИЕ И ПОВТОР
+    // ========================================================
 
     private fun playSong(song: Song, queue: List<Song>) {
         if (queue.isEmpty()) return
@@ -641,8 +872,7 @@ class MainActivity : ComponentActivity() {
         currentQueue.clear()
         currentQueue.addAll(queue)
 
-        val startIndex = queue.indexOfFirst { it.uri == song.uri }
-            .coerceAtLeast(0)
+        val startIndex = queue.indexOfFirst { it.uri == song.uri }.coerceAtLeast(0)
 
         selectedSong = song
         currentPosition = 0L
@@ -730,6 +960,11 @@ fun LightMusicApp(
     onEqualizerEnabled: (Boolean) -> Unit,
     onEqualizerBandChange: (Int, Int) -> Unit,
 
+    updateDownloadStatus: String,
+    updateDownloadProgress: Float,
+    updateDownloading: Boolean,
+    onDownloadUpdate: (String, Long, String) -> Unit,
+
     onPlay: (Song) -> Unit,
     onPlayPlaylistSong: (Song, List<Song>) -> Unit,
     onToggle: () -> Unit,
@@ -766,6 +1001,9 @@ fun LightMusicApp(
     }
     var updateUrl by remember { mutableStateOf("") }
     var updateAvailable by remember { mutableStateOf(false) }
+    var updateApkUrl by remember { mutableStateOf("") }
+    var updateApkSize by remember { mutableLongStateOf(0L) }
+    var updateApkDigest by remember { mutableStateOf("") }
     var checkingUpdate by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
@@ -805,10 +1043,19 @@ fun LightMusicApp(
 
             try {
                 val result = fetchLatestUpdate(context)
+
                 updateAvailable = result.available
                 updateUrl = result.releaseUrl
+                updateApkUrl = result.apkUrl
+                updateApkSize = result.apkSize
+                updateApkDigest = result.apkDigest
+
                 updateStatus = if (result.available) {
-                    "Доступна новая версия: ${result.version}"
+                    if (result.apkUrl.isNotBlank()) {
+                        "Доступна новая версия: ${result.version}"
+                    } else {
+                        "Новая версия найдена, но APK не прикреплён к релизу"
+                    }
                 } else {
                     "У вас последняя версия"
                 }
@@ -848,6 +1095,17 @@ fun LightMusicApp(
                     updateStatus = updateStatus,
                     checkingUpdate = checkingUpdate,
                     updateAvailable = updateAvailable,
+                    updateDownloading = updateDownloading,
+                    updateDownloadStatus = updateDownloadStatus,
+                    updateDownloadProgress = updateDownloadProgress,
+                    canDownloadUpdate = updateApkUrl.isNotBlank(),
+                    onDownloadUpdate = {
+                        onDownloadUpdate(
+                            updateApkUrl,
+                            updateApkSize,
+                            updateApkDigest
+                        )
+                    },
                     onThemeChange = {
                         darkTheme = it
                         preferences.edit().putBoolean("dark_theme", it).apply()
@@ -982,8 +1240,6 @@ fun PlayerIcon(
         val h = size.height
         val strokeWidth = 2.1.dp.toPx()
 
-        fun point(x: Float, y: Float) = Offset(x * w, y * h)
-
         fun drawStroke(path: Path) {
             drawPath(
                 path = path,
@@ -996,23 +1252,12 @@ fun PlayerIcon(
             )
         }
 
-        fun line(
-            path: Path,
-            x1: Float,
-            y1: Float,
-            x2: Float,
-            y2: Float
-        ) {
+        fun line(path: Path, x1: Float, y1: Float, x2: Float, y2: Float) {
             path.moveTo(x1 * w, y1 * h)
             path.lineTo(x2 * w, y2 * h)
         }
 
-        fun triangle(
-            path: Path,
-            left: Float,
-            right: Float,
-            direction: Int
-        ) {
+        fun triangle(path: Path, left: Float, right: Float, direction: Int) {
             val top = 0.19f
             val bottom = 0.81f
             val middle = 0.5f
@@ -1047,9 +1292,7 @@ fun PlayerIcon(
                         top = 0.18f * h,
                         right = 0.43f * w,
                         bottom = 0.82f * h,
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(
-                            1.5.dp.toPx()
-                        )
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5.dp.toPx())
                     )
                 )
                 path.addRoundRect(
@@ -1058,9 +1301,7 @@ fun PlayerIcon(
                         top = 0.18f * h,
                         right = 0.75f * w,
                         bottom = 0.82f * h,
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(
-                            1.5.dp.toPx()
-                        )
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5.dp.toPx())
                     )
                 )
                 drawPath(path, color)
@@ -1090,47 +1331,31 @@ fun PlayerIcon(
 
             "shuffle" -> {
                 val path = Path()
-
-                // Перекрещивающиеся дорожки
                 line(path, 0.13f, 0.27f, 0.29f, 0.27f)
                 line(path, 0.29f, 0.27f, 0.70f, 0.73f)
                 line(path, 0.70f, 0.73f, 0.87f, 0.73f)
-
                 line(path, 0.13f, 0.73f, 0.29f, 0.73f)
                 line(path, 0.29f, 0.73f, 0.70f, 0.27f)
                 line(path, 0.70f, 0.27f, 0.87f, 0.27f)
-
-                // Стрелки справа
                 line(path, 0.70f, 0.12f, 0.87f, 0.27f)
                 line(path, 0.70f, 0.42f, 0.87f, 0.27f)
-
                 line(path, 0.70f, 0.58f, 0.87f, 0.73f)
                 line(path, 0.70f, 0.88f, 0.87f, 0.73f)
-
                 drawStroke(path)
             }
 
             "repeat", "repeat_one", "repeat_off" -> {
                 val path = Path()
-
-                // Верхняя часть цикла
                 line(path, 0.77f, 0.28f, 0.30f, 0.28f)
                 line(path, 0.30f, 0.28f, 0.20f, 0.39f)
                 line(path, 0.20f, 0.39f, 0.20f, 0.48f)
-
-                // Стрелка сверху
                 line(path, 0.64f, 0.15f, 0.77f, 0.28f)
                 line(path, 0.64f, 0.41f, 0.77f, 0.28f)
-
-                // Нижняя часть цикла
                 line(path, 0.23f, 0.72f, 0.70f, 0.72f)
                 line(path, 0.70f, 0.72f, 0.80f, 0.61f)
                 line(path, 0.80f, 0.61f, 0.80f, 0.52f)
-
-                // Стрелка снизу
                 line(path, 0.36f, 0.59f, 0.23f, 0.72f)
                 line(path, 0.36f, 0.85f, 0.23f, 0.72f)
-
                 drawStroke(path)
 
                 if (type == "repeat_one") {
@@ -1151,7 +1376,7 @@ fun PlayerIcon(
 }
 
 // ============================================================
-// ЭКРАН МУЗЫКИ С ГРУППИРОВКОЙ
+// ЭКРАН МУЗЫКИ
 // ============================================================
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1247,19 +1472,13 @@ fun MusicScreen(
                         Text("Настройки", color = textColor)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = background
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = background)
             )
         }
     ) { padding ->
         LazyColumn(
             Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                bottom = 24.dp
-            )
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp)
         ) {
             item {
                 Spacer(Modifier.height(8.dp))
@@ -1297,10 +1516,7 @@ fun MusicScreen(
                 )
 
                 Slider(
-                    value = currentPosition.coerceIn(
-                        0L,
-                        duration.coerceAtLeast(1L)
-                    ).toFloat(),
+                    value = currentPosition.coerceIn(0L, duration.coerceAtLeast(1L)).toFloat(),
                     onValueChange = { onSeek(it.toLong()) },
                     valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
                     enabled = duration > 0,
@@ -1319,39 +1535,27 @@ fun MusicScreen(
                     Text(formatTime(duration), color = secondaryText, fontSize = 12.sp)
                 }
 
-                // КНОПКИ ПЛЕЕРА
-
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = onShuffle) {
-                        PlayerIcon(
-                            "shuffle",
-                            if (shuffleEnabled) accent else secondaryText
-                        )
+                        PlayerIcon("shuffle", if (shuffleEnabled) accent else secondaryText)
                     }
-
                     IconButton(onClick = onPrevious) {
                         PlayerIcon("previous", textColor)
                     }
-
-                    IconButton(
-                        onClick = onToggle,
-                        modifier = Modifier.size(60.dp)
-                    ) {
+                    IconButton(onClick = onToggle, modifier = Modifier.size(60.dp)) {
                         PlayerIcon(
                             if (isPlaying) "pause" else "play",
                             accent,
                             Modifier.size(34.dp)
                         )
                     }
-
                     IconButton(onClick = onNext) {
                         PlayerIcon("next", textColor)
                     }
-
                     IconButton(onClick = onRepeat) {
                         PlayerIcon(
                             when (repeatMode) {
@@ -1359,11 +1563,7 @@ fun MusicScreen(
                                 Player.REPEAT_MODE_ALL -> "repeat"
                                 else -> "repeat_off"
                             },
-                            if (repeatMode == Player.REPEAT_MODE_OFF) {
-                                secondaryText
-                            } else {
-                                accent
-                            }
+                            if (repeatMode == Player.REPEAT_MODE_OFF) secondaryText else accent
                         )
                     }
                 }
@@ -1582,12 +1782,7 @@ fun SongRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    song.artist,
-                    color = secondaryText,
-                    fontSize = 12.sp,
-                    maxLines = 1
-                )
+                Text(song.artist, color = secondaryText, fontSize = 12.sp, maxLines = 1)
             }
             if (song == selectedSong) {
                 Text("♫", color = textColor, fontSize = 20.sp)
@@ -1637,22 +1832,16 @@ fun PlaylistScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = {
-                    Text(openedPlaylist?.name ?: "Мои плейлисты", color = textColor)
-                },
+                title = { Text(openedPlaylist?.name ?: "Мои плейлисты", color = textColor) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        BackArrow(textColor)
-                    }
+                    IconButton(onClick = onBack) { BackArrow(textColor) }
                 },
                 actions = {
                     if (openedPlaylist != null) {
-                        TextButton(
-                            onClick = {
-                                playlistName = openedPlaylist.name
-                                showRenameDialog = true
-                            }
-                        ) {
+                        TextButton(onClick = {
+                            playlistName = openedPlaylist.name
+                            showRenameDialog = true
+                        }) {
                             Text("Изменить", color = textColor)
                         }
                     }
@@ -1680,10 +1869,7 @@ fun PlaylistScreen(
 
                 if (playlists.isEmpty()) {
                     item {
-                        Text(
-                            "У тебя пока нет плейлистов. Создай первый!",
-                            color = secondaryText
-                        )
+                        Text("У тебя пока нет плейлистов. Создай первый!", color = secondaryText)
                     }
                 }
 
@@ -1733,15 +1919,10 @@ fun PlaylistScreen(
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(
-                                onClick = {
-                                    onShuffle()
-                                    onPlaySong(
-                                        playlistSongs.random(),
-                                        playlistSongs
-                                    )
-                                }
-                            ) {
+                            IconButton(onClick = {
+                                onShuffle()
+                                onPlaySong(playlistSongs.random(), playlistSongs)
+                            }) {
                                 PlayerIcon(
                                     "shuffle",
                                     if (shuffleEnabled) accent else secondaryText
@@ -1757,9 +1938,7 @@ fun PlaylistScreen(
                                     },
                                     if (repeatMode == Player.REPEAT_MODE_OFF) {
                                         secondaryText
-                                    } else {
-                                        accent
-                                    }
+                                    } else accent
                                 )
                             }
                         }
@@ -1877,9 +2056,7 @@ fun PlaylistScreen(
             text = {
                 LazyColumn(Modifier.heightIn(max = 400.dp)) {
                     items(
-                        songs.filter {
-                            it.uri.toString() !in openedPlaylist.songUris
-                        },
+                        songs.filter { it.uri.toString() !in openedPlaylist.songUris },
                         key = { it.uri.toString() }
                     ) { song ->
                         TextButton(
@@ -1893,11 +2070,7 @@ fun PlaylistScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    song.artist,
-                                    color = secondaryText,
-                                    fontSize = 12.sp
-                                )
+                                Text(song.artist, color = secondaryText, fontSize = 12.sp)
                             }
                         }
                     }
@@ -1927,6 +2100,11 @@ fun SettingsScreen(
     updateStatus: String,
     checkingUpdate: Boolean,
     updateAvailable: Boolean,
+    updateDownloading: Boolean,
+    updateDownloadStatus: String,
+    updateDownloadProgress: Float,
+    canDownloadUpdate: Boolean,
+    onDownloadUpdate: () -> Unit,
     onThemeChange: (Boolean) -> Unit,
     onChooseFolder: () -> Unit,
     onResetFolder: () -> Unit,
@@ -1944,13 +2122,9 @@ fun SettingsScreen(
             TopAppBar(
                 title = { Text("Настройки", color = textColor) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        BackArrow(textColor)
-                    }
+                    IconButton(onClick = onBack) { BackArrow(textColor) }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = background
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = background)
             )
         }
     ) { padding ->
@@ -2058,19 +2232,52 @@ fun SettingsScreen(
 
                     Button(
                         onClick = onCheckUpdates,
-                        enabled = !checkingUpdate,
+                        enabled = !checkingUpdate && !updateDownloading,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (checkingUpdate) "Проверяем..." else "Проверить обновления")
+                        Text(
+                            if (checkingUpdate) "Проверяем..."
+                            else "Проверить обновления"
+                        )
                     }
 
                     if (updateAvailable) {
+                        if (canDownloadUpdate) {
+                            Button(
+                                onClick = onDownloadUpdate,
+                                enabled = !updateDownloading,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    if (updateDownloading) "Загружаем APK..."
+                                    else "Скачать и установить обновление"
+                                )
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = onOpenUpdate,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Открыть страницу обновления")
+                            Text("Открыть страницу релиза")
                         }
+                    }
+
+                    if (updateDownloading) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = updateDownloadProgress,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (updateDownloadStatus.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            updateDownloadStatus,
+                            color = secondaryText,
+                            fontSize = 12.sp
+                        )
                     }
                 }
 
@@ -2115,13 +2322,9 @@ fun EqualizerScreen(
             TopAppBar(
                 title = { Text("Эквалайзер", color = textColor) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        BackArrow(textColor)
-                    }
+                    IconButton(onClick = onBack) { BackArrow(textColor) }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = background
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = background)
             )
         }
     ) { padding ->
@@ -2207,7 +2410,7 @@ fun EqualizerScreen(
 }
 
 // ============================================================
-// ОБНОВЛЕНИЯ
+// ПРОВЕРКА ОБНОВЛЕНИЙ GITHUB
 // ============================================================
 
 suspend fun fetchLatestUpdate(context: Context): UpdateInfo =
@@ -2245,10 +2448,34 @@ suspend fun fetchLatestUpdate(context: Context): UpdateInfo =
                 .getPackageInfo(context.packageName, 0)
                 .versionName ?: "0.2.0"
 
+            val available = compareVersions(latestVersion, installedVersion) > 0
+
+            var apkUrl = ""
+            var apkSize = 0L
+            var apkDigest = ""
+
+            if (available) {
+                val assets = json.optJSONArray("assets") ?: JSONArray()
+
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+
+                    if (asset.optString("name") == "app-release.apk") {
+                        apkUrl = asset.optString("browser_download_url")
+                        apkSize = asset.optLong("size", 0L)
+                        apkDigest = asset.optString("digest", "")
+                        break
+                    }
+                }
+            }
+
             UpdateInfo(
-                available = compareVersions(latestVersion, installedVersion) > 0,
+                available = available,
                 version = latestVersion,
-                releaseUrl = releaseUrl
+                releaseUrl = releaseUrl,
+                apkUrl = apkUrl,
+                apkSize = apkSize,
+                apkDigest = apkDigest
             )
         } finally {
             connection.disconnect()
