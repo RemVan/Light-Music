@@ -2,6 +2,8 @@
 
 package com.lightmusic
 
+import com.lightmusic.model.Song
+
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
@@ -177,7 +179,7 @@ internal fun MainActivity.loadSongsFromFolder(treeUri: Uri) {
         songs.clear()
         songs.addAll(result)
 
-        if (selectedSong != null && songs.none { it.uri == selectedSong?.uri }) {
+        if (selectedSong?.uri?.scheme == "content" && songs.none { it.uri == selectedSong?.uri }) {
             player.stop()
             selectedSong = null
             isPlaying = false

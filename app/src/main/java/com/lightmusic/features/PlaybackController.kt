@@ -2,6 +2,8 @@
 
 package com.lightmusic
 
+import com.lightmusic.model.Song
+
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
@@ -46,6 +48,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -77,7 +80,15 @@ internal fun MainActivity.playSong(song: Song, queue: List<Song>) {
     duration = 0L
 
     player.setMediaItems(
-        queue.map { MediaItem.fromUri(it.uri) },
+        queue.map {
+            MediaItem.Builder()
+                .setMediaId(it.uri.toString())
+                .setUri(it.uri)
+                .setMediaMetadata(
+                    MediaMetadata.Builder().setTitle(it.title).setArtist(it.artist).build()
+                )
+                .build()
+        },
         startIndex,
         0L
     )
