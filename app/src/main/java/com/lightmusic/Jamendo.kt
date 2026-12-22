@@ -15,7 +15,7 @@ object Jamendo {
 
     suspend fun search(query: String): List<Song> = withContext(Dispatchers.IO) {
         val url = "https://api.jamendo.com/v3.0/tracks/" +
-            "?client_id=${BuildConfig.JAMENDO_CLIENT_ID}" +
+            "?client_id=${BuildConfig.JAMENDO_CLIENT_ID.trim()}" +
             "&format=json&limit=40&audioformat=mp32" +
             "&search=" + URLEncoder.encode(query.trim(), "UTF-8")
 

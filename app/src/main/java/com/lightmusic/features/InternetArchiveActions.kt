@@ -92,7 +92,7 @@ internal suspend fun MainActivity.searchInternetArchive(query: String) {
             archive.getOrDefault(emptyList())).distinctBy { it.uri }
 
         val failed = listOfNotNull(
-            "Jamendo".takeIf { jamendo.isFailure },
+            jamendo.exceptionOrNull()?.let { "Jamendo (${it.message})" },
             "Internet Archive".takeIf { archive.isFailure }
         )
         internetSearchStatus = (if (internetResults.isEmpty()) {
