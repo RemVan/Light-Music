@@ -50,14 +50,21 @@ object InternetArchive {
             .trim().lowercase().replace(Regex("\\s+"), " ")
         require(words.isNotBlank()) { "Введите название или исполнителя" }
 
-        val q = URLEncoder.encode(
-            "(title:($words) OR creator:($words)) AND mediatype:audio", "UTF-8"
-        )
-        val url = "https://archive.org/advancedsearch.php?q=$q" +
-            "&fl[]=identifier,title,creator&sort[]=downloads+desc&rows=20&output=json"
+        fun find(condition: String): JSONArray {
+            val q = URLEncoder.encode(
+                "$condition AND mediatype:audio AND NOT collection:" +
+                    "(librivoxaudio OR podcasts OR audio_bookspoetry OR radioprograms)",
+                "UTF-8"
+            )
+            val url = "https://archive.org/advancedsearch.php?q=$q" +
+                "&fl[]=identifier,title,creator&sort[]=downloads+desc&rows=20&output=json"
+            return JSONObject(requestText(url))
+                .getJSONObject("response").getJSONArray("docs")
+        }
 
-        val docs = JSONObject(requestText(url))
-            .getJSONObject("response").getJSONArray("docs")
+        // Сначала точный поиск по названию и автору, затем по всем полям
+        var docs = find("(title:($words) OR creator:($words))")
+        if (docs.length() == 0) docs = find("($words)")
 
         val limit = Semaphore(6)
         coroutineScope {
@@ -71,7 +78,10 @@ object InternetArchive {
                         }
                     }
                 }
-            }.awaitAll().flatten()
+            }.awaitAll().flatten().sortedByDescending { song ->
+                val text = "${song.artist} ${song.title}".lowercase()
+                words.split(" ").count { it in text }
+            }
         }
     }
 

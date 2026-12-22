@@ -89,7 +89,7 @@ fun InternetArchiveScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text("Internet Archive", color = textColor)
+                    Text("Поиск музыки", color = textColor)
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -154,7 +154,7 @@ fun InternetArchiveScreen(
                         Spacer(Modifier.height(3.dp))
 
                         Text(
-                            song.artist,
+                            "${song.artist} • ${song.folder}",
                             color = secondaryText,
                             fontSize = 12.sp
                         )

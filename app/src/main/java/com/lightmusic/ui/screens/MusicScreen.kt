@@ -155,14 +155,27 @@ fun MusicScreen(
                     Text("Light Music", color = textColor, fontWeight = FontWeight.Bold)
                 },
                 actions = {
-                    TextButton(onClick = onInternet) {
-                        Text("Интернет", color = textColor)
-                    }
-                    TextButton(onClick = onPlaylists) {
-                        Text("Плейлисты", color = textColor)
-                    }
-                    TextButton(onClick = onSettings) {
-                        Text("Настройки", color = textColor)
+                    var menuOpen by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(
+                                androidx.compose.ui.res.painterResource(R.drawable.ic_menu_list),
+                                contentDescription = "Меню",
+                                tint = textColor
+                            )
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            listOf(
+                                "Интернет" to onInternet,
+                                "Плейлисты" to onPlaylists,
+                                "Настройки" to onSettings
+                            ).forEach { (label, action) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = { menuOpen = false; action() }
+                                )
+                            }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = background)
