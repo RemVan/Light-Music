@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -37,14 +38,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 
 data class Song(
     val title: String,
     val artist: String,
     val uri: Uri
+)
+
+data class Playlist(
+    val id: String,
+    val name: String,
+    val songUris: List<String>
 )
 
 data class UpdateInfo(
@@ -58,6 +67,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var player: ExoPlayer
 
     private val songs = mutableStateListOf<Song>()
+    private val playlists = mutableStateListOf<Playlist>()
+    private val currentQueue = mutableStateListOf<Song>()
 
     private var selectedSong by mutableStateOf<Song?>(null)
     private var isPlaying by mutableStateOf(false)
@@ -111,9 +122,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         player = ExoPlayer.Builder(this).build()
+        loadPlaylists()
 
         player.addListener(object : Player.Listener {
-
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
@@ -139,7 +150,6 @@ class MainActivity : ComponentActivity() {
                     ?: "Выбранная папка"
 
                 loadSongsFromFolder(selectedFolder!!)
-
             } catch (_: Exception) {
                 selectedFolder = null
                 requestAudioPermission()
@@ -151,13 +161,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             LightMusicApp(
                 songs = songs,
+                playlists = playlists,
                 selectedSong = selectedSong,
                 isPlaying = isPlaying,
                 currentPosition = currentPosition,
                 duration = duration,
                 folderLabel = folderLabel,
 
-                onPlay = { playSong(it) },
+                onPlay = { playSong(it, songs.toList()) },
+                onPlayPlaylistSong = { song, queue ->
+                    playSong(song, queue)
+                },
                 onToggle = { togglePlayback() },
                 onNext = { changeSong(1) },
                 onPrevious = { changeSong(-1) },
@@ -180,9 +194,117 @@ class MainActivity : ComponentActivity() {
 
                 onResetFolder = {
                     resetMusicFolder()
+                },
+
+                onCreatePlaylist = { name ->
+                    playlists.add(
+                        Playlist(
+                            id = UUID.randomUUID().toString(),
+                            name = name,
+                            songUris = emptyList()
+                        )
+                    )
+                    savePlaylists()
+                },
+
+                onRenamePlaylist = { id, newName ->
+                    val index = playlists.indexOfFirst { it.id == id }
+                    if (index >= 0) {
+                        playlists[index] =
+                            playlists[index].copy(name = newName)
+                        savePlaylists()
+                    }
+                },
+
+                onDeletePlaylist = { id ->
+                    playlists.removeAll { it.id == id }
+                    savePlaylists()
+                },
+
+                onAddSongToPlaylist = { id, song ->
+                    val index = playlists.indexOfFirst { it.id == id }
+                    if (index >= 0) {
+                        val playlist = playlists[index]
+                        if (song.uri.toString() !in playlist.songUris) {
+                            playlists[index] = playlist.copy(
+                                songUris = playlist.songUris +
+                                    song.uri.toString()
+                            )
+                            savePlaylists()
+                        }
+                    }
+                },
+
+                onRemoveSongFromPlaylist = { id, song ->
+                    val index = playlists.indexOfFirst { it.id == id }
+                    if (index >= 0) {
+                        val playlist = playlists[index]
+                        playlists[index] = playlist.copy(
+                            songUris = playlist.songUris.filterNot {
+                                it == song.uri.toString()
+                            }
+                        )
+                        savePlaylists()
+                    }
                 }
             )
         }
+    }
+
+    private fun loadPlaylists() {
+        val saved = getSharedPreferences(
+            "light_music",
+            MODE_PRIVATE
+        ).getString("playlists", "[]") ?: "[]"
+
+        try {
+            val array = JSONArray(saved)
+            playlists.clear()
+
+            for (i in 0 until array.length()) {
+                val item = array.getJSONObject(i)
+                val uriArray = item.optJSONArray("songs") ?: JSONArray()
+                val uris = mutableListOf<String>()
+
+                for (j in 0 until uriArray.length()) {
+                    uris.add(uriArray.getString(j))
+                }
+
+                playlists.add(
+                    Playlist(
+                        id = item.optString("id", UUID.randomUUID().toString()),
+                        name = item.optString("name", "Мой плейлист"),
+                        songUris = uris
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            playlists.clear()
+        }
+    }
+
+    private fun savePlaylists() {
+        val array = JSONArray()
+
+        playlists.forEach { playlist ->
+            val songsArray = JSONArray()
+            playlist.songUris.forEach { songsArray.put(it) }
+
+            array.put(
+                JSONObject().apply {
+                    put("id", playlist.id)
+                    put("name", playlist.name)
+                    put("songs", songsArray)
+                }
+            )
+        }
+
+        getSharedPreferences(
+            "light_music",
+            MODE_PRIVATE
+        ).edit()
+            .putString("playlists", array.toString())
+            .apply()
     }
 
     private fun requestAudioPermission() {
@@ -208,7 +330,6 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val found = mutableListOf<Song>()
-
                 val collection =
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
@@ -228,31 +349,24 @@ class MainActivity : ComponentActivity() {
                     null,
                     "${MediaStore.Audio.Media.TITLE} ASC"
                 )?.use { cursor ->
-
                     val idCol = cursor.getColumnIndexOrThrow(
                         MediaStore.Audio.Media._ID
                     )
-
                     val titleCol = cursor.getColumnIndexOrThrow(
                         MediaStore.Audio.Media.TITLE
                     )
-
                     val artistCol = cursor.getColumnIndexOrThrow(
                         MediaStore.Audio.Media.ARTIST
                     )
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
-
                         val title =
-                            cursor.getString(titleCol)
-                                ?: "Без названия"
-
+                            cursor.getString(titleCol) ?: "Без названия"
                         val artist =
                             cursor.getString(artistCol)
                                 ?.takeIf {
-                                    it.isNotBlank() &&
-                                    it != "<unknown>"
+                                    it.isNotBlank() && it != "<unknown>"
                                 }
                                 ?: "Неизвестный исполнитель"
 
@@ -260,10 +374,7 @@ class MainActivity : ComponentActivity() {
                             Song(
                                 title,
                                 artist,
-                                ContentUris.withAppendedId(
-                                    collection,
-                                    id
-                                )
+                                ContentUris.withAppendedId(collection, id)
                             )
                         )
                     }
@@ -286,9 +397,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     val rootId =
                         DocumentsContract.getTreeDocumentId(treeUri)
-
                     scanFolder(treeUri, rootId, found)
-
                 } catch (_: Exception) {
                     // Папка недоступна или разрешение отозвано.
                 }
@@ -308,6 +417,7 @@ class MainActivity : ComponentActivity() {
                 isPlaying = false
                 currentPosition = 0L
                 duration = 0L
+                currentQueue.clear()
             }
         }
     }
@@ -336,15 +446,12 @@ class MainActivity : ComponentActivity() {
             null,
             null
         )?.use { cursor ->
-
             val idCol = cursor.getColumnIndexOrThrow(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID
             )
-
             val nameCol = cursor.getColumnIndexOrThrow(
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME
             )
-
             val mimeCol = cursor.getColumnIndexOrThrow(
                 DocumentsContract.Document.COLUMN_MIME_TYPE
             )
@@ -353,18 +460,13 @@ class MainActivity : ComponentActivity() {
                 val id = cursor.getString(idCol)
                 val name =
                     cursor.getString(nameCol) ?: "Без названия"
-
                 val mime = cursor.getString(mimeCol) ?: ""
 
-                if (
-                    mime == DocumentsContract.Document.MIME_TYPE_DIR
-                ) {
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     scanFolder(treeUri, id, result)
-
                 } else if (
                     mime.startsWith("audio/") ||
-                    name.substringAfterLast('.', "")
-                        .lowercase() in setOf(
+                    name.substringAfterLast('.', "").lowercase() in setOf(
                         "mp3", "m4a", "aac", "flac",
                         "ogg", "wav", "opus", "3gp"
                     )
@@ -397,11 +499,13 @@ class MainActivity : ComponentActivity() {
 
         selectedFolder = null
         folderLabel = "Вся музыка"
-
         requestAudioPermission()
     }
 
-    private fun playSong(song: Song) {
+    private fun playSong(song: Song, queue: List<Song>) {
+        currentQueue.clear()
+        currentQueue.addAll(queue)
+
         selectedSong = song
         currentPosition = 0L
         duration = 0L
@@ -413,28 +517,32 @@ class MainActivity : ComponentActivity() {
 
     private fun togglePlayback() {
         if (selectedSong == null) {
-            songs.firstOrNull()?.let { playSong(it) }
-
+            songs.firstOrNull()?.let {
+                playSong(it, songs.toList())
+            }
         } else if (player.isPlaying) {
             player.pause()
-
         } else {
             player.play()
         }
     }
 
     private fun changeSong(direction: Int) {
-        if (songs.isEmpty()) return
+        if (currentQueue.isEmpty()) {
+            if (songs.isEmpty()) return
+            currentQueue.addAll(songs)
+        }
 
-        val currentIndex = songs.indexOf(selectedSong)
+        val currentIndex = currentQueue.indexOf(selectedSong)
 
         val nextIndex = if (currentIndex < 0) {
             0
         } else {
-            (currentIndex + direction + songs.size) % songs.size
+            (currentIndex + direction + currentQueue.size) %
+                currentQueue.size
         }
 
-        playSong(songs[nextIndex])
+        playSong(currentQueue[nextIndex], currentQueue.toList())
     }
 
     override fun onDestroy() {
@@ -446,77 +554,60 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun LightMusicApp(
     songs: List<Song>,
+    playlists: List<Playlist>,
     selectedSong: Song?,
     isPlaying: Boolean,
     currentPosition: Long,
     duration: Long,
     folderLabel: String,
     onPlay: (Song) -> Unit,
+    onPlayPlaylistSong: (Song, List<Song>) -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
     onSeek: (Long) -> Unit,
     onProgress: () -> Unit,
     onChooseFolder: () -> Unit,
-    onResetFolder: () -> Unit
+    onResetFolder: () -> Unit,
+    onCreatePlaylist: (String) -> Unit,
+    onRenamePlaylist: (String, String) -> Unit,
+    onDeletePlaylist: (String) -> Unit,
+    onAddSongToPlaylist: (String, Song) -> Unit,
+    onRemoveSongFromPlaylist: (String, Song) -> Unit
 ) {
-    val context =
-        androidx.compose.ui.platform.LocalContext.current
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     val preferences = remember {
-        context.getSharedPreferences(
-            "light_music",
-            Context.MODE_PRIVATE
-        )
+        context.getSharedPreferences("light_music", Context.MODE_PRIVATE)
     }
 
     var darkTheme by remember {
-        mutableStateOf(
-            preferences.getBoolean("dark_theme", false)
-        )
+        mutableStateOf(preferences.getBoolean("dark_theme", false))
     }
 
-    var settingsOpen by remember {
-        mutableStateOf(false)
-    }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var playlistsOpen by remember { mutableStateOf(false) }
+    var openedPlaylistId by remember { mutableStateOf<String?>(null) }
 
     var updateStatus by remember {
         mutableStateOf("Проверка ещё не выполнялась")
     }
-
-    var updateUrl by remember {
-        mutableStateOf("")
-    }
-
-    var updateAvailable by remember {
-        mutableStateOf(false)
-    }
-
-    var checkingUpdate by remember {
-        mutableStateOf(false)
-    }
+    var updateUrl by remember { mutableStateOf("") }
+    var updateAvailable by remember { mutableStateOf(false) }
+    var checkingUpdate by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
 
     val background =
-        if (darkTheme) Color(0xFF121212)
-        else Color.White
-
+        if (darkTheme) Color(0xFF121212) else Color.White
     val surface =
-        if (darkTheme) Color(0xFF202020)
-        else Color(0xFFF4F4F4)
-
+        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
     val textColor =
-        if (darkTheme) Color.White
-        else Color(0xFF171717)
-
+        if (darkTheme) Color.White else Color(0xFF171717)
     val secondaryText =
-        if (darkTheme) Color(0xFFAAAAAA)
-        else Color(0xFF777777)
-
+        if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
     val accent =
-        if (darkTheme) Color.White
-        else Color(0xFF222222)
+        if (darkTheme) Color.White else Color(0xFF222222)
 
     val colors = if (darkTheme) {
         darkColorScheme(
@@ -547,7 +638,6 @@ fun LightMusicApp(
 
             try {
                 val result = fetchLatestUpdate(context)
-
                 updateAvailable = result.available
                 updateUrl = result.releaseUrl
 
@@ -556,7 +646,6 @@ fun LightMusicApp(
                 } else {
                     "У вас последняя версия"
                 }
-
             } catch (_: Exception) {
                 updateAvailable = false
                 updateStatus =
@@ -576,72 +665,96 @@ fun LightMusicApp(
             modifier = Modifier.fillMaxSize(),
             color = background
         ) {
-            if (settingsOpen) {
-                SettingsScreen(
-                    darkTheme = darkTheme,
-                    textColor = textColor,
-                    secondaryText = secondaryText,
-                    accent = accent,
-                    folderLabel = folderLabel,
-                    updateStatus = updateStatus,
-                    checkingUpdate = checkingUpdate,
-                    updateAvailable = updateAvailable,
-
-                    onThemeChange = {
-                        darkTheme = it
-
-                        preferences.edit()
-                            .putBoolean("dark_theme", it)
-                            .apply()
-                    },
-
-                    onChooseFolder = onChooseFolder,
-                    onResetFolder = onResetFolder,
-
-                    onCheckUpdates = {
-                        checkUpdates()
-                    },
-
-                    onOpenUpdate = {
-                        if (updateUrl.isNotBlank()) {
-                            context.startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse(updateUrl)
+            when {
+                settingsOpen -> {
+                    SettingsScreen(
+                        darkTheme = darkTheme,
+                        textColor = textColor,
+                        secondaryText = secondaryText,
+                        accent = accent,
+                        folderLabel = folderLabel,
+                        updateStatus = updateStatus,
+                        checkingUpdate = checkingUpdate,
+                        updateAvailable = updateAvailable,
+                        onThemeChange = {
+                            darkTheme = it
+                            preferences.edit()
+                                .putBoolean("dark_theme", it)
+                                .apply()
+                        },
+                        onChooseFolder = onChooseFolder,
+                        onResetFolder = onResetFolder,
+                        onCheckUpdates = { checkUpdates() },
+                        onOpenUpdate = {
+                            if (updateUrl.isNotBlank()) {
+                                context.startActivity(
+                                    Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(updateUrl)
+                                    )
                                 )
-                            )
-                        }
-                    },
+                            }
+                        },
+                        onBack = { settingsOpen = false }
+                    )
+                }
 
-                    onBack = {
-                        settingsOpen = false
-                    }
-                )
+                playlistsOpen -> {
+                    PlaylistScreen(
+                        playlists = playlists,
+                        songs = songs,
+                        openedPlaylistId = openedPlaylistId,
+                        textColor = textColor,
+                        secondaryText = secondaryText,
+                        surface = surface,
+                        accent = accent,
+                        onBack = {
+                            if (openedPlaylistId != null) {
+                                openedPlaylistId = null
+                            } else {
+                                playlistsOpen = false
+                            }
+                        },
+                        onOpenPlaylist = { openedPlaylistId = it },
+                        onCreatePlaylist = onCreatePlaylist,
+                        onRenamePlaylist = onRenamePlaylist,
+                        onDeletePlaylist = {
+                            onDeletePlaylist(it)
+                            if (openedPlaylistId == it) {
+                                openedPlaylistId = null
+                            }
+                        },
+                        onAddSong = onAddSongToPlaylist,
+                        onRemoveSong = onRemoveSongFromPlaylist,
+                        onPlaySong = onPlayPlaylistSong
+                    )
+                }
 
-            } else {
-                MusicScreen(
-                    songs = songs,
-                    selectedSong = selectedSong,
-                    isPlaying = isPlaying,
-                    currentPosition = currentPosition,
-                    duration = duration,
-                    background = background,
-                    surface = surface,
-                    textColor = textColor,
-                    secondaryText = secondaryText,
-                    accent = accent,
-
-                    onSettings = {
-                        settingsOpen = true
-                    },
-
-                    onPlay = onPlay,
-                    onToggle = onToggle,
-                    onNext = onNext,
-                    onPrevious = onPrevious,
-                    onSeek = onSeek,
-                    onProgress = onProgress
-                )
+                else -> {
+                    MusicScreen(
+                        songs = songs,
+                        selectedSong = selectedSong,
+                        isPlaying = isPlaying,
+                        currentPosition = currentPosition,
+                        duration = duration,
+                        background = background,
+                        surface = surface,
+                        textColor = textColor,
+                        secondaryText = secondaryText,
+                        accent = accent,
+                        onSettings = { settingsOpen = true },
+                        onPlaylists = {
+                            playlistsOpen = true
+                            openedPlaylistId = null
+                        },
+                        onPlay = onPlay,
+                        onToggle = onToggle,
+                        onNext = onNext,
+                        onPrevious = onPrevious,
+                        onSeek = onSeek,
+                        onProgress = onProgress
+                    )
+                }
             }
         }
     }
@@ -661,6 +774,7 @@ fun MusicScreen(
     secondaryText: Color,
     accent: Color,
     onSettings: () -> Unit,
+    onPlaylists: () -> Unit,
     onPlay: (Song) -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
@@ -673,13 +787,11 @@ fun MusicScreen(
             onProgress()
             delay(500)
         }
-
         onProgress()
     }
 
     Scaffold(
         containerColor = background,
-
         topBar = {
             TopAppBar(
                 title = {
@@ -689,28 +801,24 @@ fun MusicScreen(
                         fontWeight = FontWeight.Bold
                     )
                 },
-
                 actions = {
+                    TextButton(onClick = onPlaylists) {
+                        Text("Плейлисты", color = textColor)
+                    }
                     TextButton(onClick = onSettings) {
                         Text("Настройки", color = textColor)
                     }
                 },
-
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = background
                 )
             )
         }
     ) { padding ->
-
-        // Весь экран находится внутри одного LazyColumn.
-        // Поэтому заголовок «МОЯ МУЗЫКА» прокручивается вместе со списком.
-
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-
             contentPadding = PaddingValues(
                 start = 20.dp,
                 end = 20.dp,
@@ -733,17 +841,10 @@ fun MusicScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1.15f)
-                        .background(
-                            surface,
-                            RoundedCornerShape(18.dp)
-                        ),
+                        .background(surface, RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        "♫",
-                        color = accent,
-                        fontSize = 88.sp
-                    )
+                    Text("♫", color = accent, fontSize = 88.sp)
                 }
 
                 Spacer(Modifier.height(16.dp))
@@ -765,23 +866,14 @@ fun MusicScreen(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Spacer(Modifier.height(8.dp))
-
                 Slider(
                     value = currentPosition.coerceIn(
                         0L,
                         duration.coerceAtLeast(1L)
                     ).toFloat(),
-
-                    onValueChange = {
-                        onSeek(it.toLong())
-                    },
-
-                    valueRange =
-                        0f..duration.coerceAtLeast(1L).toFloat(),
-
+                    onValueChange = { onSeek(it.toLong()) },
+                    valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
                     enabled = duration > 0,
-
                     colors = SliderDefaults.colors(
                         thumbColor = accent,
                         activeTrackColor = accent,
@@ -798,7 +890,6 @@ fun MusicScreen(
                         color = secondaryText,
                         fontSize = 12.sp
                     )
-
                     Text(
                         formatTime(duration),
                         color = secondaryText,
@@ -814,9 +905,7 @@ fun MusicScreen(
                     TextButton(onClick = onPrevious) {
                         Text("Пред.", color = textColor)
                     }
-
                     Spacer(Modifier.width(20.dp))
-
                     TextButton(onClick = onToggle) {
                         Text(
                             if (isPlaying) "Ⅱ" else "▶",
@@ -824,18 +913,14 @@ fun MusicScreen(
                             fontSize = 32.sp
                         )
                     }
-
                     Spacer(Modifier.width(20.dp))
-
                     TextButton(onClick = onNext) {
                         Text("След.", color = textColor)
                     }
                 }
 
                 Spacer(Modifier.height(8.dp))
-
                 HorizontalDivider(color = surface)
-
                 Spacer(Modifier.height(14.dp))
 
                 Text(
@@ -844,7 +929,6 @@ fun MusicScreen(
                     fontSize = 11.sp,
                     letterSpacing = 2.sp
                 )
-
                 Spacer(Modifier.height(4.dp))
             }
 
@@ -856,24 +940,17 @@ fun MusicScreen(
                         modifier = Modifier.padding(vertical = 18.dp)
                     )
                 }
-
             } else {
                 itemsIndexed(
                     songs,
-                    key = { index, song ->
-                        "${song.uri}-$index"
-                    }
+                    key = { index, song -> "${song.uri}-$index" }
                 ) { index, song ->
-
                     Column {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    onPlay(song)
-                                }
+                                .clickable { onPlay(song) }
                                 .padding(vertical = 13.dp),
-
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
@@ -881,7 +958,6 @@ fun MusicScreen(
                                 color = secondaryText,
                                 modifier = Modifier.width(32.dp)
                             )
-
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     song.title,
@@ -890,7 +966,6 @@ fun MusicScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-
                                 Text(
                                     song.artist,
                                     color = secondaryText,
@@ -898,21 +973,336 @@ fun MusicScreen(
                                     maxLines = 1
                                 )
                             }
-
                             if (song == selectedSong) {
-                                Text(
-                                    "♫",
-                                    color = accent,
-                                    fontSize = 20.sp
-                                )
+                                Text("♫", color = accent, fontSize = 20.sp)
                             }
                         }
-
                         HorizontalDivider(color = surface)
                     }
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PlaylistScreen(
+    playlists: List<Playlist>,
+    songs: List<Song>,
+    openedPlaylistId: String?,
+    textColor: Color,
+    secondaryText: Color,
+    surface: Color,
+    accent: Color,
+    onBack: () -> Unit,
+    onOpenPlaylist: (String) -> Unit,
+    onCreatePlaylist: (String) -> Unit,
+    onRenamePlaylist: (String, String) -> Unit,
+    onDeletePlaylist: (String) -> Unit,
+    onAddSong: (String, Song) -> Unit,
+    onRemoveSong: (String, Song) -> Unit,
+    onPlaySong: (Song, List<Song>) -> Unit
+) {
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var showAddSongsDialog by remember { mutableStateOf(false) }
+    var playlistName by remember { mutableStateOf("") }
+
+    val openedPlaylist = playlists.find { it.id == openedPlaylistId }
+    val playlistSongs = openedPlaylist?.songUris
+        ?.mapNotNull { uri ->
+            songs.find { it.uri.toString() == uri }
+        }
+        ?: emptyList()
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        openedPlaylist?.name ?: "Мои плейлисты",
+                        color = textColor
+                    )
+                },
+                navigationIcon = {
+                    TextButton(onClick = onBack) {
+                        Text("← Назад", color = textColor)
+                    }
+                },
+                actions = {
+                    if (openedPlaylist != null) {
+                        TextButton(
+                            onClick = {
+                                playlistName = openedPlaylist.name
+                                showRenameDialog = true
+                            }
+                        ) {
+                            Text("Изменить", color = textColor)
+                        }
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(20.dp)
+        ) {
+            if (openedPlaylist == null) {
+                item {
+                    Button(
+                        onClick = {
+                            playlistName = ""
+                            showCreateDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("+ Создать плейлист")
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+
+                if (playlists.isEmpty()) {
+                    item {
+                        Text(
+                            "У тебя пока нет плейлистов. Создай первый!",
+                            color = secondaryText
+                        )
+                    }
+                }
+
+                items(playlists, key = { it.id }) { playlist ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenPlaylist(playlist.id) }
+                            .background(
+                                surface,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                playlist.name,
+                                color = textColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "${playlist.songUris.size} песен",
+                                color = secondaryText,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Text("›", color = textColor, fontSize = 26.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+            } else {
+                item {
+                    Button(
+                        onClick = { showAddSongsDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("+ Добавить песни")
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = { onDeletePlaylist(openedPlaylist.id) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Удалить плейлист")
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+
+                    if (playlistSongs.isNotEmpty()) {
+                        Button(
+                            onClick = {
+                                onPlaySong(
+                                    playlistSongs.first(),
+                                    playlistSongs
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("▶ Воспроизвести плейлист")
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
+                }
+
+                if (playlistSongs.isEmpty()) {
+                    item {
+                        Text(
+                            "В этом плейлисте пока нет доступных песен.",
+                            color = secondaryText
+                        )
+                    }
+                }
+
+                itemsIndexed(
+                    playlistSongs,
+                    key = { index, song -> "${song.uri}-$index" }
+                ) { index, song ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    onPlaySong(song, playlistSongs)
+                                }
+                        ) {
+                            Text(
+                                song.title,
+                                color = textColor,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                song.artist,
+                                color = secondaryText,
+                                fontSize = 12.sp
+                            )
+                        }
+
+                        TextButton(
+                            onClick = {
+                                onRemoveSong(openedPlaylist.id, song)
+                            }
+                        ) {
+                            Text("Убрать", color = textColor)
+                        }
+                    }
+                    HorizontalDivider(color = surface)
+                }
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateDialog = false },
+            title = { Text("Новый плейлист") },
+            text = {
+                OutlinedTextField(
+                    value = playlistName,
+                    onValueChange = { playlistName = it },
+                    label = { Text("Название") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = playlistName.trim()
+                        if (name.isNotEmpty()) {
+                            onCreatePlaylist(name)
+                            showCreateDialog = false
+                        }
+                    }
+                ) {
+                    Text("Создать")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (showRenameDialog && openedPlaylist != null) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Переименовать плейлист") },
+            text = {
+                OutlinedTextField(
+                    value = playlistName,
+                    onValueChange = { playlistName = it },
+                    label = { Text("Новое название") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = playlistName.trim()
+                        if (name.isNotEmpty()) {
+                            onRenamePlaylist(openedPlaylist.id, name)
+                            showRenameDialog = false
+                        }
+                    }
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (showAddSongsDialog && openedPlaylist != null) {
+        AlertDialog(
+            onDismissRequest = { showAddSongsDialog = false },
+            title = { Text("Добавить песни") },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 400.dp)
+                ) {
+                    items(
+                        songs.filter {
+                            it.uri.toString() !in openedPlaylist.songUris
+                        },
+                        key = { it.uri.toString() }
+                    ) { song ->
+                        TextButton(
+                            onClick = {
+                                onAddSong(openedPlaylist.id, song)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    song.title,
+                                    color = textColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    song.artist,
+                                    color = secondaryText,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAddSongsDialog = false }) {
+                    Text("Готово")
+                }
+            }
+        )
     }
 }
 
@@ -935,44 +1325,30 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     val background =
-        if (darkTheme) Color(0xFF121212)
-        else Color.White
-
+        if (darkTheme) Color(0xFF121212) else Color.White
     val surface =
-        if (darkTheme) Color(0xFF202020)
-        else Color(0xFFF4F4F4)
+        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
 
     Scaffold(
         containerColor = background,
-
         topBar = {
             TopAppBar(
-                title = {
-                    Text("Настройки", color = textColor)
-                },
-
+                title = { Text("Настройки", color = textColor) },
                 navigationIcon = {
                     TextButton(onClick = onBack) {
-                        Text(
-                            "← Назад",
-                            color = textColor,
-                            fontSize = 16.sp
-                        )
+                        Text("← Назад", color = textColor, fontSize = 16.sp)
                     }
                 },
-
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = background
                 )
             )
         }
     ) { padding ->
-
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-
             contentPadding = PaddingValues(20.dp)
         ) {
             item {
@@ -988,12 +1364,8 @@ fun SettingsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            surface,
-                            RoundedCornerShape(14.dp)
-                        )
+                        .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp),
-
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -1002,14 +1374,12 @@ fun SettingsScreen(
                             color = textColor,
                             fontWeight = FontWeight.Medium
                         )
-
                         Text(
                             if (darkTheme) "Включена" else "Выключена",
                             color = secondaryText,
                             fontSize = 12.sp
                         )
                     }
-
                     Switch(
                         checked = darkTheme,
                         onCheckedChange = onThemeChange
@@ -1030,25 +1400,16 @@ fun SettingsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            surface,
-                            RoundedCornerShape(14.dp)
-                        )
+                        .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp),
-
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         Modifier
                             .size(22.dp)
-                            .background(
-                                accent,
-                                RoundedCornerShape(50)
-                            )
+                            .background(accent, RoundedCornerShape(50))
                     )
-
                     Spacer(Modifier.width(12.dp))
-
                     Text(
                         "Монохромный",
                         color = textColor,
@@ -1070,10 +1431,7 @@ fun SettingsScreen(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .background(
-                            surface,
-                            RoundedCornerShape(14.dp)
-                        )
+                        .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp)
                 ) {
                     Text(
@@ -1081,24 +1439,19 @@ fun SettingsScreen(
                         color = textColor,
                         fontWeight = FontWeight.Medium
                     )
-
                     Spacer(Modifier.height(4.dp))
-
                     Text(
                         folderLabel,
                         color = secondaryText,
                         fontSize = 12.sp
                     )
-
                     Spacer(Modifier.height(12.dp))
-
                     Button(
                         onClick = onChooseFolder,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Выбрать папку")
                     }
-
                     OutlinedButton(
                         onClick = onResetFolder,
                         modifier = Modifier.fillMaxWidth()
@@ -1121,10 +1474,7 @@ fun SettingsScreen(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .background(
-                            surface,
-                            RoundedCornerShape(14.dp)
-                        )
+                        .background(surface, RoundedCornerShape(14.dp))
                         .padding(16.dp)
                 ) {
                     Text(
@@ -1132,31 +1482,23 @@ fun SettingsScreen(
                         color = textColor,
                         fontWeight = FontWeight.Bold
                     )
-
                     Spacer(Modifier.height(6.dp))
-
                     Text(
                         updateStatus,
                         color = secondaryText,
                         fontSize = 13.sp
                     )
-
                     Spacer(Modifier.height(12.dp))
-
                     Button(
                         onClick = onCheckUpdates,
                         enabled = !checkingUpdate,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            if (checkingUpdate) {
-                                "Проверяем..."
-                            } else {
-                                "Проверить обновления"
-                            }
+                            if (checkingUpdate) "Проверяем..."
+                            else "Проверить обновления"
                         )
                     }
-
                     if (updateAvailable) {
                         OutlinedButton(
                             onClick = onOpenUpdate,
@@ -1182,7 +1524,6 @@ fun SettingsScreen(
 suspend fun fetchLatestUpdate(
     context: Context
 ): UpdateInfo = withContext(Dispatchers.IO) {
-
     val connection = URL(
         "https://api.github.com/repos/RemVan/Light-Music/releases/latest"
     ).openConnection() as HttpURLConnection
@@ -1196,7 +1537,6 @@ suspend fun fetchLatestUpdate(
             "Accept",
             "application/vnd.github+json"
         )
-
         connection.setRequestProperty(
             "User-Agent",
             "LightMusic-Android"
@@ -1211,49 +1551,35 @@ suspend fun fetchLatestUpdate(
             .use { it.readText() }
 
         val json = JSONObject(response)
-
         val latestVersion =
             json.getString("tag_name").removePrefix("v")
-
-        val releaseUrl =
-            json.getString("html_url")
+        val releaseUrl = json.getString("html_url")
 
         val installedVersion =
             context.packageManager
                 .getPackageInfo(context.packageName, 0)
-                .versionName ?: "0.1.0"
+                .versionName ?: "0.2.0"
 
         UpdateInfo(
             available = compareVersions(
                 latestVersion,
                 installedVersion
             ) > 0,
-
             version = latestVersion,
             releaseUrl = releaseUrl
         )
-
     } finally {
         connection.disconnect()
     }
 }
 
-fun compareVersions(
-    first: String,
-    second: String
-): Int {
-    val a = first.split(".").map {
-        it.toIntOrNull() ?: 0
-    }
-
-    val b = second.split(".").map {
-        it.toIntOrNull() ?: 0
-    }
+fun compareVersions(first: String, second: String): Int {
+    val a = first.split(".").map { it.toIntOrNull() ?: 0 }
+    val b = second.split(".").map { it.toIntOrNull() ?: 0 }
 
     for (i in 0 until maxOf(a.size, b.size)) {
         val x = a.getOrElse(i) { 0 }
         val y = b.getOrElse(i) { 0 }
-
         if (x != y) return x.compareTo(y)
     }
 
@@ -1264,6 +1590,5 @@ fun formatTime(milliseconds: Long): String {
     val totalSeconds = milliseconds / 1000
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
-
     return "%d:%02d".format(minutes, seconds)
 }
