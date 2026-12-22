@@ -1,5 +1,7 @@
 package com.lightmusic
 
+import com.lightmusic.model.Song
+
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
@@ -108,7 +110,13 @@ fun InternetArchiveScreen(
                 onValueChange = { query = it },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("Название или исполнитель") },
-                singleLine = true
+                singleLine = true,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                    onSearch = { if (query.isNotBlank() && !searching) onSearch(query.trim()) }
+                )
             )
 
             Spacer(Modifier.height(8.dp))
@@ -171,7 +179,7 @@ fun InternetArchiveScreen(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text(
-                                        if (savingId == song.sourceId) {
+                                        if (savingId == song.uri.toString()) {
                                             "Скачиваем..."
                                         } else {
                                             "Сохранить"
