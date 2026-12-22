@@ -36,6 +36,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -152,15 +153,13 @@ class MainActivity : ComponentActivity() {
             }
         })
 
-        // Получаем аудиосессию ExoPlayer для подключения эквалайзера.
-        player.addListener(object : Player.Listener {
+        player.addAnalyticsListener(object : AnalyticsListener {
 
-            override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                if (audioSessionId > 0) {
-                    attachEqualizer(audioSessionId)
-                } else {
-                    equalizerStatus = "Ожидание аудиосессии..."
-                }
+            override fun onAudioSessionIdChanged(
+                eventTime: AnalyticsListener.EventTime,
+                audioSessionId: Int
+            ) {
+                attachEqualizer(audioSessionId)
             }
         })
 
@@ -360,7 +359,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Имя изменено, чтобы не конфликтовать с setter свойства equalizerEnabled.
     private fun changeEqualizerEnabled(enabled: Boolean) {
         try {
             equalizer?.enabled = enabled
@@ -1258,8 +1256,12 @@ fun PlaylistScreen(
                     )
                 },
                 navigationIcon = {
-                    TextButton(onClick = onBack) {
-                        Text("← Назад", color = textColor)
+                    IconButton(onClick = onBack) {
+                        Text(
+                            "←",
+                            color = textColor,
+                            fontSize = 26.sp
+                        )
                     }
                 },
                 actions = {
@@ -1572,8 +1574,12 @@ fun SettingsScreen(
             TopAppBar(
                 title = { Text("Настройки", color = textColor) },
                 navigationIcon = {
-                    TextButton(onClick = onBack) {
-                        Text("← Назад", color = textColor, fontSize = 16.sp)
+                    IconButton(onClick = onBack) {
+                        Text(
+                            "←",
+                            color = textColor,
+                            fontSize = 26.sp
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1817,8 +1823,12 @@ fun EqualizerScreen(
                     Text("Эквалайзер", color = textColor)
                 },
                 navigationIcon = {
-                    TextButton(onClick = onBack) {
-                        Text("← Назад", color = textColor)
+                    IconButton(onClick = onBack) {
+                        Text(
+                            "←",
+                            color = textColor,
+                            fontSize = 26.sp
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
