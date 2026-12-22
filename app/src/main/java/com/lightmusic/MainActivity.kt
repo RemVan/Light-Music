@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -33,7 +34,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -62,9 +65,22 @@ data class UpdateInfo(
     val releaseUrl: String
 )
 
+@OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
 
     private lateinit var player: ExoPlayer
+
+    // Эквалайзер
+    private var equalizer: Equalizer? = null
+    private var equalizerAvailable by mutableStateOf(false)
+    private var equalizerEnabled by mutableStateOf(false)
+    private var equalizerStatus by mutableStateOf("Запусти музыку")
+
+    private var equalizerMinLevel by mutableIntStateOf(-1500)
+    private var equalizerMaxLevel by mutableIntStateOf(1500)
+
+    private val equalizerBandLevels = mutableStateListOf<Int>()
+    private val equalizerBandFrequencies = mutableStateListOf<Int>()
 
     private val songs = mutableStateListOf<Song>()
     private val playlists = mutableStateListOf<Playlist>()
@@ -125,6 +141,7 @@ class MainActivity : ComponentActivity() {
         loadPlaylists()
 
         player.addListener(object : Player.Listener {
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
@@ -133,6 +150,17 @@ class MainActivity : ComponentActivity() {
                 duration = player.duration.coerceAtLeast(0L)
                 currentPosition =
                     player.currentPosition.coerceAtLeast(0L)
+            }
+        })
+
+        // Получаем аудиосессию ExoPlayer для подключения эквалайзера.
+        player.addAnalyticsListener(object : AnalyticsListener {
+
+            override fun onAudioSessionIdChanged(
+                eventTime: AnalyticsListener.EventTime,
+                audioSessionId: Int
+            ) {
+                attachEqualizer(audioSessionId)
             }
         })
 
@@ -167,6 +195,19 @@ class MainActivity : ComponentActivity() {
                 currentPosition = currentPosition,
                 duration = duration,
                 folderLabel = folderLabel,
+
+                equalizerAvailable = equalizerAvailable,
+                equalizerEnabled = equalizerEnabled,
+                equalizerStatus = equalizerStatus,
+                equalizerMinLevel = equalizerMinLevel,
+                equalizerMaxLevel = equalizerMaxLevel,
+                equalizerBandLevels = equalizerBandLevels.toList(),
+                equalizerBandFrequencies = equalizerBandFrequencies.toList(),
+
+                onEqualizerEnabled = { setEqualizerEnabled(it) },
+                onEqualizerBandChange = { index, level ->
+                    setEqualizerBandLevel(index, level)
+                },
 
                 onPlay = { playSong(it, songs.toList()) },
                 onPlayPlaylistSong = { song, queue ->
@@ -251,6 +292,122 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // -------------------- ЭКВАЛАЙЗЕР --------------------
+
+    private fun attachEqualizer(audioSessionId: Int) {
+        if (audioSessionId <= 0) return
+
+        try {
+            equalizer?.release()
+            equalizer = null
+
+            val effect = Equalizer(0, audioSessionId)
+            val range = effect.bandLevelRange
+
+            equalizerMinLevel = range[0].toInt()
+            equalizerMaxLevel = range[1].toInt()
+
+            equalizerBandLevels.clear()
+            equalizerBandFrequencies.clear()
+
+            val prefs = getSharedPreferences(
+                "light_music",
+                MODE_PRIVATE
+            )
+
+            for (i in 0 until effect.numberOfBands.toInt()) {
+                val savedLevel = prefs.getInt(
+                    "eq_band_$i",
+                    0
+                ).coerceIn(
+                    equalizerMinLevel,
+                    equalizerMaxLevel
+                )
+
+                equalizerBandLevels.add(savedLevel)
+
+                equalizerBandFrequencies.add(
+                    effect.getCenterFreq(i.toShort())
+                )
+
+                effect.setBandLevel(
+                    i.toShort(),
+                    savedLevel.toShort()
+                )
+            }
+
+            equalizerEnabled = prefs.getBoolean(
+                "eq_enabled",
+                false
+            )
+
+            effect.enabled = equalizerEnabled
+
+            equalizer = effect
+            equalizerAvailable = true
+            equalizerStatus = "Эквалайзер доступен"
+
+        } catch (_: Exception) {
+            equalizer?.release()
+            equalizer = null
+            equalizerAvailable = false
+            equalizerEnabled = false
+            equalizerBandLevels.clear()
+            equalizerBandFrequencies.clear()
+            equalizerStatus = "Эквалайзер недоступен на устройстве"
+        }
+    }
+
+    private fun setEqualizerEnabled(enabled: Boolean) {
+        try {
+            equalizer?.enabled = enabled
+            equalizerEnabled = enabled
+
+            getSharedPreferences(
+                "light_music",
+                MODE_PRIVATE
+            ).edit()
+                .putBoolean("eq_enabled", enabled)
+                .apply()
+
+        } catch (_: Exception) {
+            equalizerStatus = "Не удалось изменить настройку"
+        }
+    }
+
+    private fun setEqualizerBandLevel(
+        index: Int,
+        level: Int
+    ) {
+        if (index !in equalizerBandLevels.indices) return
+
+        val safeLevel = level.coerceIn(
+            equalizerMinLevel,
+            equalizerMaxLevel
+        )
+
+        try {
+            equalizer?.setBandLevel(
+                index.toShort(),
+                safeLevel.toShort()
+            )
+
+            equalizerBandLevels[index] = safeLevel
+
+            getSharedPreferences(
+                "light_music",
+                MODE_PRIVATE
+            ).edit()
+                .putInt("eq_band_$index", safeLevel)
+                .apply()
+
+        } catch (_: Exception) {
+            equalizerStatus = "Не удалось изменить частоту"
+        }
+    }
+
+    // -------------------- ПЛЕЙЛИСТЫ --------------------
+
     private fun loadPlaylists() {
         val saved = getSharedPreferences(
             "light_music",
@@ -272,8 +429,14 @@ class MainActivity : ComponentActivity() {
 
                 playlists.add(
                     Playlist(
-                        id = item.optString("id", UUID.randomUUID().toString()),
-                        name = item.optString("name", "Мой плейлист"),
+                        id = item.optString(
+                            "id",
+                            UUID.randomUUID().toString()
+                        ),
+                        name = item.optString(
+                            "name",
+                            "Мой плейлист"
+                        ),
                         songUris = uris
                     )
                 )
@@ -306,6 +469,8 @@ class MainActivity : ComponentActivity() {
             .putString("playlists", array.toString())
             .apply()
     }
+
+    // -------------------- МУЗЫКА --------------------
 
     private fun requestAudioPermission() {
         val permission = if (Build.VERSION.SDK_INT >= 33) {
@@ -502,6 +667,8 @@ class MainActivity : ComponentActivity() {
         requestAudioPermission()
     }
 
+    // -------------------- УПРАВЛЕНИЕ ПЛЕЕРОМ --------------------
+
     private fun playSong(song: Song, queue: List<Song>) {
         currentQueue.clear()
         currentQueue.addAll(queue)
@@ -546,10 +713,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        equalizer?.release()
+        equalizer = null
+
         player.release()
         super.onDestroy()
     }
 }
+
+// ============================================================
+// ГЛАВНОЕ ПРИЛОЖЕНИЕ
+// ============================================================
 
 @Composable
 fun LightMusicApp(
@@ -560,6 +734,17 @@ fun LightMusicApp(
     currentPosition: Long,
     duration: Long,
     folderLabel: String,
+
+    equalizerAvailable: Boolean,
+    equalizerEnabled: Boolean,
+    equalizerStatus: String,
+    equalizerMinLevel: Int,
+    equalizerMaxLevel: Int,
+    equalizerBandLevels: List<Int>,
+    equalizerBandFrequencies: List<Int>,
+    onEqualizerEnabled: (Boolean) -> Unit,
+    onEqualizerBandChange: (Int, Int) -> Unit,
+
     onPlay: (Song) -> Unit,
     onPlayPlaylistSong: (Song, List<Song>) -> Unit,
     onToggle: () -> Unit,
@@ -578,14 +763,20 @@ fun LightMusicApp(
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val preferences = remember {
-        context.getSharedPreferences("light_music", Context.MODE_PRIVATE)
+        context.getSharedPreferences(
+            "light_music",
+            Context.MODE_PRIVATE
+        )
     }
 
     var darkTheme by remember {
-        mutableStateOf(preferences.getBoolean("dark_theme", false))
+        mutableStateOf(
+            preferences.getBoolean("dark_theme", false)
+        )
     }
 
     var settingsOpen by remember { mutableStateOf(false) }
+    var equalizerOpen by remember { mutableStateOf(false) }
     var playlistsOpen by remember { mutableStateOf(false) }
     var openedPlaylistId by remember { mutableStateOf<String?>(null) }
 
@@ -666,6 +857,22 @@ fun LightMusicApp(
             color = background
         ) {
             when {
+                equalizerOpen -> {
+                    EqualizerScreen(
+                        darkTheme = darkTheme,
+                        available = equalizerAvailable,
+                        enabled = equalizerEnabled,
+                        status = equalizerStatus,
+                        minLevel = equalizerMinLevel,
+                        maxLevel = equalizerMaxLevel,
+                        levels = equalizerBandLevels,
+                        frequencies = equalizerBandFrequencies,
+                        onEnabledChange = onEqualizerEnabled,
+                        onBandChange = onEqualizerBandChange,
+                        onBack = { equalizerOpen = false }
+                    )
+                }
+
                 settingsOpen -> {
                     SettingsScreen(
                         darkTheme = darkTheme,
@@ -676,15 +883,21 @@ fun LightMusicApp(
                         updateStatus = updateStatus,
                         checkingUpdate = checkingUpdate,
                         updateAvailable = updateAvailable,
+
                         onThemeChange = {
                             darkTheme = it
                             preferences.edit()
                                 .putBoolean("dark_theme", it)
                                 .apply()
                         },
+
                         onChooseFolder = onChooseFolder,
                         onResetFolder = onResetFolder,
+                        onOpenEqualizer = {
+                            equalizerOpen = true
+                        },
                         onCheckUpdates = { checkUpdates() },
+
                         onOpenUpdate = {
                             if (updateUrl.isNotBlank()) {
                                 context.startActivity(
@@ -695,6 +908,7 @@ fun LightMusicApp(
                                 )
                             }
                         },
+
                         onBack = { settingsOpen = false }
                     )
                 }
@@ -708,6 +922,7 @@ fun LightMusicApp(
                         secondaryText = secondaryText,
                         surface = surface,
                         accent = accent,
+
                         onBack = {
                             if (openedPlaylistId != null) {
                                 openedPlaylistId = null
@@ -715,15 +930,18 @@ fun LightMusicApp(
                                 playlistsOpen = false
                             }
                         },
+
                         onOpenPlaylist = { openedPlaylistId = it },
                         onCreatePlaylist = onCreatePlaylist,
                         onRenamePlaylist = onRenamePlaylist,
+
                         onDeletePlaylist = {
                             onDeletePlaylist(it)
                             if (openedPlaylistId == it) {
                                 openedPlaylistId = null
                             }
                         },
+
                         onAddSong = onAddSongToPlaylist,
                         onRemoveSong = onRemoveSongFromPlaylist,
                         onPlaySong = onPlayPlaylistSong
@@ -742,11 +960,14 @@ fun LightMusicApp(
                         textColor = textColor,
                         secondaryText = secondaryText,
                         accent = accent,
+
                         onSettings = { settingsOpen = true },
+
                         onPlaylists = {
                             playlistsOpen = true
                             openedPlaylistId = null
                         },
+
                         onPlay = onPlay,
                         onToggle = onToggle,
                         onNext = onNext,
@@ -759,6 +980,10 @@ fun LightMusicApp(
         }
     }
 }
+
+// ============================================================
+// ЭКРАН МУЗЫКИ
+// ============================================================
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -985,6 +1210,10 @@ fun MusicScreen(
     }
 }
 
+// ============================================================
+// ЭКРАН ПЛЕЙЛИСТОВ
+// ============================================================
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlaylistScreen(
@@ -1150,7 +1379,7 @@ fun PlaylistScreen(
                 itemsIndexed(
                     playlistSongs,
                     key = { index, song -> "${song.uri}-$index" }
-                ) { index, song ->
+                ) { _, song ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1306,6 +1535,10 @@ fun PlaylistScreen(
     }
 }
 
+// ============================================================
+// НАСТРОЙКИ
+// ============================================================
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -1320,6 +1553,7 @@ fun SettingsScreen(
     onThemeChange: (Boolean) -> Unit,
     onChooseFolder: () -> Unit,
     onResetFolder: () -> Unit,
+    onOpenEqualizer: () -> Unit,
     onCheckUpdates: () -> Unit,
     onOpenUpdate: () -> Unit,
     onBack: () -> Unit
@@ -1415,6 +1649,25 @@ fun SettingsScreen(
                         color = textColor,
                         fontWeight = FontWeight.Medium
                     )
+                }
+
+                // Новый раздел эквалайзера
+                Spacer(Modifier.height(24.dp))
+
+                Text(
+                    "ЗВУК",
+                    color = secondaryText,
+                    fontSize = 11.sp,
+                    letterSpacing = 2.sp
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                Button(
+                    onClick = onOpenEqualizer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Открыть эквалайзер")
                 }
 
                 Spacer(Modifier.height(24.dp))
@@ -1520,6 +1773,194 @@ fun SettingsScreen(
         }
     }
 }
+
+// ============================================================
+// ЭКРАН ЭКВАЛАЙЗЕРА
+// ============================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EqualizerScreen(
+    darkTheme: Boolean,
+    available: Boolean,
+    enabled: Boolean,
+    status: String,
+    minLevel: Int,
+    maxLevel: Int,
+    levels: List<Int>,
+    frequencies: List<Int>,
+    onEnabledChange: (Boolean) -> Unit,
+    onBandChange: (Int, Int) -> Unit,
+    onBack: () -> Unit
+) {
+    val background =
+        if (darkTheme) Color(0xFF121212) else Color.White
+
+    val surface =
+        if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
+
+    val textColor =
+        if (darkTheme) Color.White else Color(0xFF171717)
+
+    val secondaryText =
+        if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
+
+    val accent = textColor
+
+    Scaffold(
+        containerColor = background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text("Эквалайзер", color = textColor)
+                },
+                navigationIcon = {
+                    TextButton(onClick = onBack) {
+                        Text("← Назад", color = textColor)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = background
+                )
+            )
+        }
+    ) { padding ->
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(20.dp)
+        ) {
+            item {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(
+                            surface,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        "Состояние",
+                        color = textColor,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Spacer(Modifier.height(5.dp))
+
+                    Text(
+                        status,
+                        color = secondaryText,
+                        fontSize = 13.sp
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Эквалайзер",
+                            color = textColor,
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = onEnabledChange,
+                            enabled = available
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(20.dp))
+
+                Text(
+                    "ЧАСТОТЫ",
+                    color = secondaryText,
+                    fontSize = 11.sp,
+                    letterSpacing = 2.sp
+                )
+
+                Spacer(Modifier.height(12.dp))
+            }
+
+            if (!available) {
+                item {
+                    Text(
+                        "Запусти воспроизведение музыки. Если эквалайзер не появится, возможно, устройство не поддерживает этот аудиоэффект.",
+                        color = secondaryText
+                    )
+                }
+            } else {
+                itemsIndexed(levels) { index, level ->
+
+                    val frequency =
+                        frequencies.getOrNull(index) ?: 0
+
+                    val frequencyLabel = when {
+                        frequency >= 1_000_000 ->
+                            "${frequency / 1_000_000} кГц"
+
+                        else ->
+                            "${frequency / 1000} Гц"
+                    }
+
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(
+                                surface,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement =
+                                Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                frequencyLabel,
+                                color = textColor,
+                                fontWeight = FontWeight.Medium
+                            )
+
+                            Text(
+                                "%.1f дБ".format(level / 100f),
+                                color = secondaryText
+                            )
+                        }
+
+                        Slider(
+                            value = level.toFloat(),
+                            onValueChange = {
+                                onBandChange(index, it.toInt())
+                            },
+                            valueRange = minLevel.toFloat()..
+                                maxLevel.toFloat(),
+                            enabled = enabled,
+                            colors = SliderDefaults.colors(
+                                thumbColor = accent,
+                                activeTrackColor = accent,
+                                inactiveTrackColor = background
+                            )
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
+// ОБНОВЛЕНИЯ
+// ============================================================
 
 suspend fun fetchLatestUpdate(
     context: Context
