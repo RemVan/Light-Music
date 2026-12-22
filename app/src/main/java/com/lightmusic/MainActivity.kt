@@ -36,7 +36,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.AnalyticsListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -154,13 +153,14 @@ class MainActivity : ComponentActivity() {
         })
 
         // Получаем аудиосессию ExoPlayer для подключения эквалайзера.
-        player.addAnalyticsListener(object : AnalyticsListener {
+        player.addListener(object : Player.Listener {
 
-            override fun onAudioSessionIdChanged(
-                eventTime: AnalyticsListener.EventTime,
-                audioSessionId: Int
-            ) {
-                attachEqualizer(audioSessionId)
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                if (audioSessionId > 0) {
+                    attachEqualizer(audioSessionId)
+                } else {
+                    equalizerStatus = "Ожидание аудиосессии..."
+                }
             }
         })
 
