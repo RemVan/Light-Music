@@ -1,5 +1,9 @@
 package com.lightmusic
 
+import androidx.activity.compose.BackHandler
+import com.lightmusic.model.Song
+import com.lightmusic.model.Playlist
+
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
@@ -206,6 +210,16 @@ fun LightMusicApp(
     }
 
     LaunchedEffect(Unit) { checkUpdates() }
+
+    BackHandler(enabled = equalizerOpen || settingsOpen || playlistsOpen || internetOpen) {
+        when {
+            equalizerOpen -> equalizerOpen = false
+            settingsOpen -> settingsOpen = false
+            openedPlaylistId != null -> openedPlaylistId = null
+            playlistsOpen -> playlistsOpen = false
+            else -> internetOpen = false
+        }
+    }
 
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize(), color = background) {
