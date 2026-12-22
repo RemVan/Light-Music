@@ -39,22 +39,38 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build APK
+      - name: Build signed APK
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/lightmusic-release.jks
         run: |
+          set -e
+
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "Missing keystore secret"
+            exit 1
+          fi
+
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" \
+            | base64 --decode > "$RELEASE_KEYSTORE_PATH"
+
           ROOT=$(find source -mindepth 1 -maxdepth 1 -type d | head -n 1)
           cd "$ROOT"
 
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew :app:assembleDebug --stacktrace --info
+            ./gradlew :app:assembleRelease
           else
-            gradle :app:assembleDebug --stacktrace --info
+            gradle :app:assembleRelease
           fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: LightMusic-APK
-          path: source/*/app/build/outputs/apk/debug/*.apk
+          path: source/*/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
