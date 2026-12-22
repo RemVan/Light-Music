@@ -8,12 +8,33 @@ android {
     namespace = "com.lightmusic"
     compileSdk = 35
 
+    signingConfigs {
+        create("release") {
+            storeFile = file(
+                System.getenv("RELEASE_KEYSTORE_PATH")
+                    ?: error("Missing keystore path")
+            )
+            storePassword = System.getenv("RELEASE_STORE_PASSWORD")
+                ?: error("Missing store password")
+            keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                ?: error("Missing key alias")
+            keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+                ?: error("Missing key password")
+        }
+    }
+
     defaultConfig {
         applicationId = "com.lightmusic"
         minSdk = 26
         targetSdk = 35
         versionCode = 2
         versionName = "2.0.0"
+    }
+
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.getByName("release")
+        }
     }
 
     compileOptions {
@@ -35,7 +56,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
