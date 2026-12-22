@@ -7,6 +7,12 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.lightmusic.model.Song
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -38,103 +44,79 @@ object InternetArchive {
         return allowedMarkers.any(value::contains)
     }
 
-    suspend fun search(query: String): List<Song> =
-        withContext(Dispatchers.IO) {
-            require(query.isNotBlank()) {
-                "Введите название или исполнителя"
-            }
+    suspend fun search(query: String): List<Song> = withContext(Dispatchers.IO) {
+        // убираем спецсимволы поискового синтаксиса
+        val words = query.replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+            .trim().lowercase().replace(Regex("\\s+"), " ")
+        require(words.isNotBlank()) { "Введите название или исполнителя" }
 
-            val encodedQuery = URLEncoder.encode(
-                "$query AND mediatype:audio",
-                "UTF-8"
-            )
+        val q = URLEncoder.encode(
+            "(title:($words) OR creator:($words)) AND mediatype:audio", "UTF-8"
+        )
+        val url = "https://archive.org/advancedsearch.php?q=$q" +
+            "&fl[]=identifier,title,creator&sort[]=downloads+desc&rows=20&output=json"
 
-            val searchUrl =
-                "https://archive.org/advancedsearch.php" +
-                    "?q=$encodedQuery" +
-                    "&fl[]=identifier,title,creator" +
-                    "&rows=20&page=1&output=json"
+        val docs = JSONObject(requestText(url))
+            .getJSONObject("response").getJSONArray("docs")
 
-            val response = requestText(searchUrl)
-
-            val docs = JSONObject(response)
-                .getJSONObject("response")
-                .getJSONArray("docs")
-
-            val found = mutableListOf<Song>()
-
-            for (i in 0 until docs.length()) {
-                val doc = docs.getJSONObject(i)
-                val identifier = doc.optString("identifier")
-
-                if (identifier.isBlank()) continue
-
-                try {
-                    val metadataText = requestText(
-                        "https://archive.org/metadata/$identifier"
-                    )
-
-                    val metadataJson = JSONObject(metadataText)
-                    val metadata = metadataJson.optJSONObject("metadata")
-                        ?: continue
-
-                    val license = metadata.optString("licenseurl")
-                    val files = metadataJson.optJSONArray("files")
-                        ?: continue
-
-                    var selectedFile: String? = null
-
-                    for (j in 0 until files.length()) {
-                        val file = files.optJSONObject(j) ?: continue
-                        val name = file.optString("name")
-                        val extension = name.substringAfterLast(
-                            '.',
-                            ""
-                        ).lowercase()
-
-                        if (
-                            extension in audioExtensions &&
-                            file.optString("source") == "original"
-                        ) {
-                            selectedFile = name
-                            break
+        val limit = Semaphore(6)
+        coroutineScope {
+            (0 until docs.length()).map { i ->
+                async {
+                    limit.withPermit {
+                        try {
+                            loadTracks(docs.getJSONObject(i))
+                        } catch (_: Exception) {
+                            emptyList<Song>()
                         }
                     }
-
-                    val fileName = selectedFile ?: continue
-
-                    val mediaUrl =
-                        "https://archive.org/download/$identifier/" +
-                            Uri.encode(fileName)
-
-                    val title = doc.optString("title")
-                        .ifBlank {
-                            fileName.substringBeforeLast('.')
-                        }
-
-                    val artist = doc.optString("creator")
-                        .ifBlank { "Internet Archive" }
-
-                    found.add(
-                        Song(
-                            title = title,
-                            artist = artist,
-                            uri = Uri.parse(mediaUrl),
-                            folder = "Internet Archive",
-                            album = "Internet Archive",
-                            sourceId = identifier,
-                            canDownload = isLicenseAllowed(license),
-                            downloadUrl = mediaUrl,
-                            license = license
-                        )
-                    )
-                } catch (_: Exception) {
-                    // Пропускаем недоступную запись.
                 }
-            }
-
-            found
+            }.awaitAll().flatten()
         }
+    }
+
+    // До 5 треков из одной записи: сначала MP3, иначе оригиналы
+    private fun loadTracks(doc: JSONObject): List<Song> {
+        val id = doc.optString("identifier")
+        if (id.isBlank()) return emptyList()
+
+        val json = JSONObject(requestText("https://archive.org/metadata/$id"))
+        val license = json.optJSONObject("metadata")?.optString("licenseurl").orEmpty()
+        val array = json.optJSONArray("files") ?: return emptyList()
+        val files = (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+            .filter { it.optString("private") != "true" }
+
+        fun ext(file: JSONObject) =
+            file.optString("name").substringAfterLast('.', "").lowercase()
+
+        val chosen = files.filter { ext(it) == "mp3" }.ifEmpty {
+            files.filter { ext(it) in audioExtensions && it.optString("source") == "original" }
+        }.take(5)
+
+        val creator = when (val value = doc.opt("creator")) {
+            is JSONArray -> (0 until value.length()).joinToString { value.optString(it) }
+            else -> value?.toString().orEmpty()
+        }.ifBlank { "Internet Archive" }
+
+        return chosen.map { file ->
+            val name = file.optString("name")
+            val mediaUrl = "https://archive.org/download/$id/" + Uri.encode(name, "/")
+            val title = file.optString("title").ifBlank {
+                name.substringAfterLast('/').substringBeforeLast('.')
+            }
+            Song(
+                title = title,
+                artist = creator,
+                uri = Uri.parse(mediaUrl),
+                folder = "Internet Archive",
+                album = doc.optString("title").ifBlank { "Internet Archive" },
+                sourceId = id,
+                canDownload = isLicenseAllowed(license),
+                downloadUrl = mediaUrl,
+                license = license
+            )
+        }
+    }
 
     suspend fun save(
         context: Context,

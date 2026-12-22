@@ -1,5 +1,8 @@
 package com.lightmusic
 
+import com.lightmusic.model.Song
+import com.lightmusic.model.Playlist
+
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
@@ -46,8 +49,10 @@ import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import android.content.ComponentName
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -62,41 +67,15 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 
-data class Song(
-    val title: String,
-    val artist: String,
-    val uri: Uri,
-    val folder: String = "Без папки",
-    val album: String = "Без альбома",
-    val voice: Boolean = false,
-    val other: Boolean = false,
-    val sourceId: String? = null,
-    val canDownload: Boolean = false,
-    val downloadUrl: String? = null,
-    val license: String = ""
-)
-
-data class Playlist(
-    val id: String,
-    val name: String,
-    val songUris: List<String>
-)
-
-data class UpdateInfo(
-    val available: Boolean,
-    val version: String,
-    val releaseUrl: String,
-    val apkUrl: String = "",
-    val apkSize: Long = 0L,
-    val apkDigest: String = ""
-)
-
 @OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
 
-    internal lateinit var player: ExoPlayer
+    internal lateinit var player: Player
+    private lateinit var controllerFuture: ListenableFuture<MediaController>
 
-    internal var equalizer: Equalizer? = null
+    internal var equalizer: Equalizer?
+        get() = PlaybackService.equalizer
+        set(value) { PlaybackService.equalizer = value }
     internal var equalizerAvailable by mutableStateOf(false)
     internal var equalizerEnabled by mutableStateOf(false)
     internal var equalizerStatus by mutableStateOf("Запусти музыку")
@@ -169,8 +148,19 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        player = ExoPlayer.Builder(this).build()
         loadPlaylists()
+
+        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+        controllerFuture = MediaController.Builder(this, token).buildAsync()
+        controllerFuture.addListener({
+            if (!isDestroyed) {
+                player = controllerFuture.get()
+                onPlayerReady()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun onPlayerReady() {
 
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -183,21 +173,32 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                val uri = mediaItem?.localConfiguration?.uri
+                val uri = mediaItem?.mediaId?.let(Uri::parse)
                 selectedSong = currentQueue.find { it.uri == uri }
                 currentPosition = 0L
                 duration = player.duration.coerceAtLeast(0L)
             }
         })
 
-        player.addAnalyticsListener(object : AnalyticsListener {
-            override fun onAudioSessionIdChanged(
-                eventTime: AnalyticsListener.EventTime,
-                audioSessionId: Int
-            ) {
-                attachEqualizer(audioSessionId)
-            }
-        })
+        // Восстанавливаем состояние, если музыка уже играла в фоне
+        currentQueue.clear()
+        for (i in 0 until player.mediaItemCount) {
+            val item = player.getMediaItemAt(i)
+            currentQueue.add(
+                Song(
+                    title = item.mediaMetadata.title?.toString() ?: "Без названия",
+                    artist = item.mediaMetadata.artist?.toString() ?: "",
+                    uri = Uri.parse(item.mediaId)
+                )
+            )
+        }
+        selectedSong = currentQueue.getOrNull(player.currentMediaItemIndex)
+        isPlaying = player.isPlaying
+        currentPosition = player.currentPosition.coerceAtLeast(0L)
+        duration = player.duration.coerceAtLeast(0L)
+        shuffleEnabled = player.shuffleModeEnabled
+        repeatMode = player.repeatMode
+        attachEqualizer(PlaybackService.audioSessionId)
 
         val savedFolder = getSharedPreferences(
             "light_music",
@@ -359,9 +360,7 @@ class MainActivity : ComponentActivity() {
     // ========================================================
 
     override fun onDestroy() {
-        equalizer?.release()
-        equalizer = null
-        player.release()
+        MediaController.releaseFuture(controllerFuture)
         super.onDestroy()
     }
 }
