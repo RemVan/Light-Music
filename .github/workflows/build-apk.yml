@@ -1,4 +1,4 @@
-name: Build Light Music APK
+name: Build and Release Light Music APK
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -41,6 +41,24 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
+      - name: Read app version
+        id: version
+        run: |
+          set -e
+          ROOT=$(find source -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          VERSION=$(grep -E 'versionName[[:space:]]*=' \
+            "$ROOT/app/build.gradle.kts" \
+            | head -n 1 \
+            | sed -E 's/.*"([^"]+)".*/\1/')
+
+          if [ -z "$VERSION" ]; then
+            echo "Could not read versionName"
+            exit 1
+          fi
+
+          echo "name=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
 
       - name: Build signed APK
         env:
@@ -100,10 +118,21 @@ jobs:
 
           "$APKSIGNER" verify --verbose --print-certs "$APK"
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: LightMusic-APK
-          path: source/*/app/build/outputs/apk/release/*.apk
+          path: source/*/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.name }}
+          name: Light Music v${{ steps.version.outputs.name }}
+          target_commitish: main
+          generate_release_notes: true
+          files: source/*/app/build/outputs/apk/release/app-release.apk
+          fail_on_unmatched_files: true
+          make_latest: true
