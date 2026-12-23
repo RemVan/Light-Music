@@ -73,6 +73,8 @@ fun SettingsScreen(
     textColor: Color,
     secondaryText: Color,
     accent: Color,
+    accentName: String,
+    onAccentChange: (String) -> Unit,
     folderLabel: String,
     updateStatus: String,
     checkingUpdate: Boolean,
@@ -139,18 +141,26 @@ fun SettingsScreen(
                 Text("ЦВЕТ", color = secondaryText, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
 
-                Row(
+                Column(
                     Modifier.fillMaxWidth()
                         .background(surface, RoundedCornerShape(14.dp))
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(16.dp)
                 ) {
-                    Box(
-                        Modifier.size(22.dp)
-                            .background(accent, RoundedCornerShape(50))
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text("Монохромный", color = textColor)
+                    accentColors.chunked(4).forEach { line ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            line.forEach { (name, light, dark) ->
+                                RadioButton(
+                                    selected = name == accentName,
+                                    onClick = { onAccentChange(name) },
+                                    colors = RadioButtonDefaults.colors(
+                                        selectedColor = if (darkTheme) dark else light,
+                                        unselectedColor = if (darkTheme) dark else light
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    Text(accentName, color = textColor)
                 }
 
                 Spacer(Modifier.height(24.dp))

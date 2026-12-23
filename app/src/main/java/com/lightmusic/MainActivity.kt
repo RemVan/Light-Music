@@ -200,6 +200,16 @@ class MainActivity : ComponentActivity() {
         repeatMode = player.repeatMode
         attachEqualizer(PlaybackService.audioSessionId)
 
+        // Длительность восстановленного трека становится известна чуть позже
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    duration = player.duration.coerceAtLeast(0L)
+                    currentPosition = player.currentPosition.coerceAtLeast(0L)
+                }
+            }
+        })
+
         val savedFolder = getSharedPreferences(
             "light_music",
             MODE_PRIVATE

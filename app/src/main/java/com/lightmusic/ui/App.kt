@@ -131,6 +131,10 @@ fun LightMusicApp(
         mutableStateOf(preferences.getBoolean("dark_theme", false))
     }
 
+    var accentName by remember {
+        mutableStateOf(preferences.getString("accent", "Монохромный") ?: "Монохромный")
+    }
+
     var settingsOpen by remember { mutableStateOf(false) }
     var equalizerOpen by remember { mutableStateOf(false) }
     var playlistsOpen by remember { mutableStateOf(false) }
@@ -153,7 +157,8 @@ fun LightMusicApp(
     val surface = if (darkTheme) Color(0xFF202020) else Color(0xFFF4F4F4)
     val textColor = if (darkTheme) Color.White else Color(0xFF171717)
     val secondaryText = if (darkTheme) Color(0xFFAAAAAA) else Color(0xFF777777)
-    val accent = if (darkTheme) Color.White else Color(0xFF222222)
+    val accentChoice = accentColors.firstOrNull { it.first == accentName } ?: accentColors.first()
+    val accent = if (darkTheme) accentChoice.third else accentChoice.second
 
     val colors = if (darkTheme) {
         darkColorScheme(
@@ -221,7 +226,9 @@ fun LightMusicApp(
         }
     }
 
-    MaterialTheme(colorScheme = colors) {
+    MaterialTheme(
+        colorScheme = colors.copy(onPrimary = if (darkTheme) Color.Black else Color.White)
+    ) {
         Surface(Modifier.fillMaxSize(), color = background) {
             when {
                 equalizerOpen -> EqualizerScreen(
@@ -242,6 +249,11 @@ fun LightMusicApp(
                     textColor = textColor,
                     secondaryText = secondaryText,
                     accent = accent,
+                    accentName = accentName,
+                    onAccentChange = {
+                        accentName = it
+                        preferences.edit().putString("accent", it).apply()
+                    },
                     folderLabel = folderLabel,
                     updateStatus = updateStatus,
                     checkingUpdate = checkingUpdate,
