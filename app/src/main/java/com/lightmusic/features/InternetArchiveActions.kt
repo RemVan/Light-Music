@@ -2,8 +2,6 @@
 
 package com.lightmusic
 
-import kotlinx.coroutines.async
-import kotlinx.coroutines.supervisorScope
 
 import com.lightmusic.model.Song
 
@@ -81,25 +79,12 @@ internal suspend fun MainActivity.searchInternetArchive(query: String) {
     internetResults = emptyList()
 
     try {
-        // Оба источника опрашиваются одновременно; сбой одного не мешает другому
-        val (jamendo, archive) = supervisorScope {
-            val first = async { if (Jamendo.enabled) Jamendo.search(query) else emptyList() }
-            val second = async { InternetArchive.search(query) }
-            runCatching { first.await() } to runCatching { second.await() }
-        }
-
-        internetResults = (jamendo.getOrDefault(emptyList()) +
-            archive.getOrDefault(emptyList())).distinctBy { it.uri }
-
-        val failed = listOfNotNull(
-            jamendo.exceptionOrNull()?.let { "Jamendo (${it.message})" },
-            "Internet Archive".takeIf { archive.isFailure }
-        )
-        internetSearchStatus = (if (internetResults.isEmpty()) {
+        internetResults = InternetArchive.search(query)
+        internetSearchStatus = if (internetResults.isEmpty()) {
             "Ничего не найдено"
         } else {
             "Найдено треков: ${internetResults.size}"
-        }) + if (failed.isEmpty()) "" else ". Не отвечает: ${failed.joinToString()}"
+        }
     } catch (e: Exception) {
         internetSearchStatus = "Ошибка поиска: ${e.message ?: "проверь подключение"}"
     } finally {

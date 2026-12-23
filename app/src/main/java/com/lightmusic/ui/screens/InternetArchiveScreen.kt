@@ -129,35 +129,6 @@ fun InternetArchiveScreen(
                 Text(if (searching) "Поиск..." else "Искать музыку")
             }
 
-            // Эти сервисы открываются в своих приложениях или в браузере
-            val context = androidx.compose.ui.platform.LocalContext.current
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(
-                    "Яндекс" to "https://music.yandex.ru/search?text=",
-                    "YouTube" to "https://music.youtube.com/search?q=",
-                    "VK" to "https://vk.com/audio?q="
-                ).forEach { (name, address) ->
-                    OutlinedButton(
-                        onClick = {
-                            val url = address + android.net.Uri.encode(query.trim())
-                            try {
-                                context.startActivity(
-                                    android.content.Intent(
-                                        android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse(url)
-                                    )
-                                )
-                            } catch (_: android.content.ActivityNotFoundException) {
-                                // нет ни приложения, ни браузера
-                            }
-                        },
-                        enabled = query.isNotBlank(),
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text(name) }
-                }
-            }
-
             if (status.isNotBlank()) {
                 Spacer(Modifier.height(10.dp))
                 Text(status, color = secondaryText, fontSize = 13.sp)

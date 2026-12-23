@@ -1,5 +1,11 @@
 package com.lightmusic
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.ui.draw.clip
 import com.lightmusic.model.Song
 
 import android.Manifest
@@ -164,15 +170,34 @@ fun MusicScreen(
                                 tint = textColor
                             )
                         }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            listOf(
-                                "Интернет" to onInternet,
-                                "Плейлисты" to onPlaylists,
-                                "Настройки" to onSettings
-                            ).forEach { (label, action) ->
-                                DropdownMenuItem(
-                                    text = { Text(label) },
-                                    onClick = { menuOpen = false; action() }
+                        if (menuOpen) {
+                            ModalBottomSheet(onDismissRequest = { menuOpen = false }) {
+                                Text(
+                                    "Light Music",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                                )
+                                listOf(
+                                    Triple("Поиск музыки", Icons.Default.Search, onInternet),
+                                    Triple("Плейлисты", Icons.Default.LibraryMusic, onPlaylists),
+                                    Triple("Настройки", Icons.Default.Settings, onSettings)
+                                ).forEach { (label, icon, action) ->
+                                    ListItem(
+                                        headlineContent = { Text(label) },
+                                        leadingContent = { Icon(icon, null, tint = accent) },
+                                        trailingContent = { Icon(Icons.Default.ChevronRight, null) },
+                                        modifier = Modifier
+                                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .clickable { menuOpen = false; action() }
+                                    )
+                                }
+                                Text(
+                                    "Версия ${BuildConfig.VERSION_NAME}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)
                                 )
                             }
                         }
