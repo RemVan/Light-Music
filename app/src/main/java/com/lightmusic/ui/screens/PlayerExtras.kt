@@ -81,25 +81,8 @@ fun CoverArt(song: Song?, accent: Color, surface: Color, modifier: Modifier) {
         if (cover != null) {
             Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         } else {
-            Text("♫", color = accent, fontSize = 32.sp)
+            Text("♫", color = accent, fontSize = 88.sp)
         }
     }
 }
 
-@Composable
-fun SleepTimer() {
-    var minutes by remember { mutableStateOf(PlaybackService.sleepMinutes()) }
-    Text("Таймер сна")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(0, 15, 30, 60).forEach { value ->
-            FilterChip(
-                selected = minutes == value,
-                onClick = {
-                    minutes = value
-                    PlaybackService.setSleepTimer(value)
-                },
-                label = { Text(if (value == 0) "Выкл" else "$value мин") }
-            )
-        }
-    }
-}

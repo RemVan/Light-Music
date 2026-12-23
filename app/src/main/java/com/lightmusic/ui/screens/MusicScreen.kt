@@ -1,7 +1,6 @@
 package com.lightmusic
 
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.LibraryMusic
@@ -110,32 +109,168 @@ fun MusicScreen(
 
     val context = androidx.compose.ui.platform.LocalContext.current
     var favorites by remember { mutableStateOf(loadFavorites(context)) }
+    var listOpen by remember { mutableStateOf<String?>(null) } // "favorites" или "search"
     var query by remember { mutableStateOf("") }
-    var onlyFavorites by remember { mutableStateOf(false) }
-    var playerOpen by remember { mutableStateOf(false) }
     fun toggleFavorite(song: Song) {
         val key = song.uri.toString()
         favorites = if (key in favorites) favorites - key else favorites + key
         saveFavorites(context, favorites)
     }
 
-    if (playerOpen) {
-        ModalBottomSheet(
-            onDismissRequest = { playerOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = background
+    listOpen?.let { mode ->
+        ModalBottomSheet(onDismissRequest = { listOpen = null }) {
+            val found = songs.filter {
+                if (mode == "favorites") it.uri.toString() in favorites
+                else it.title.contains(query.trim(), true) || it.artist.contains(query.trim(), true)
+            }
+            Column(Modifier.fillMaxHeight(0.9f).padding(horizontal = 16.dp)) {
+                if (mode == "favorites") {
+                    Text("Избранное", style = MaterialTheme.typography.headlineSmall)
+                } else {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("Название или исполнитель") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (found.isEmpty()) Text("Здесь пока пусто", Modifier.padding(vertical = 16.dp))
+                LazyColumn {
+                    items(found) { song ->
+                        ListItem(
+                            headlineContent = { Text(song.title, maxLines = 1) },
+                            supportingContent = { Text(song.artist, maxLines = 1) },
+                            trailingContent = {
+                                Heart(song.uri.toString() in favorites, accent) { toggleFavorite(song) }
+                            },
+                            modifier = Modifier.clickable { onPlay(song) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(isPlaying, selectedSong) {
+        while (isPlaying) {
+            onProgress()
+            delay(500)
+        }
+        onProgress()
+    }
+
+    val normalSongs = songs.filter { !it.voice && !it.other }
+    val voiceSongs = songs.filter { it.voice }
+    val otherSongs = songs.filter { it.other }
+
+    val visibleSongs = when {
+        specialCategory == "voice" -> voiceSongs
+        specialCategory == "other" -> otherSongs
+        selectedAlbum != null -> normalSongs.filter {
+            it.folder == selectedFolder &&
+                it.artist == selectedArtist &&
+                it.album == selectedAlbum
+        }
+        selectedArtist != null -> normalSongs.filter {
+            it.folder == selectedFolder && it.artist == selectedArtist
+        }
+        selectedFolder != null -> normalSongs.filter {
+            it.folder == selectedFolder
+        }
+        else -> emptyList()
+    }
+
+    val pageTitle = when {
+        specialCategory == "voice" -> "Голосовые записи"
+        specialCategory == "other" -> "Другие аудиофайлы"
+        selectedAlbum != null -> selectedAlbum!!
+        selectedArtist != null -> selectedArtist!!
+        selectedFolder != null -> selectedFolder!!
+        else -> "Моя музыка"
+    }
+
+    fun goBack() {
+        when {
+            specialCategory != null -> specialCategory = null
+            selectedAlbum != null -> selectedAlbum = null
+            selectedArtist != null -> selectedArtist = null
+            selectedFolder != null -> selectedFolder = null
+        }
+    }
+
+    Scaffold(
+        containerColor = background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text("Light Music", color = textColor, fontWeight = FontWeight.Bold)
+                },
+                actions = {
+                    var menuOpen by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(
+                                androidx.compose.ui.res.painterResource(R.drawable.ic_menu_list),
+                                contentDescription = "Меню",
+                                tint = textColor
+                            )
+                        }
+                        if (menuOpen) {
+                            ModalBottomSheet(onDismissRequest = { menuOpen = false }) {
+                                Text(
+                                    "Light Music",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                                )
+                                listOf(
+                                    Triple("Избранное", Icons.Default.Favorite, { listOpen = "favorites" }),
+                                    Triple("Поиск по своей музыке", Icons.Default.LibraryMusic, { listOpen = "search" }),
+                                    Triple("Поиск в интернете", Icons.Default.Search, onInternet),
+                                    Triple("Плейлисты", Icons.Default.LibraryMusic, onPlaylists),
+                                    Triple("Настройки", Icons.Default.Settings, onSettings)
+                                ).forEach { (label, icon, action) ->
+                                    ListItem(
+                                        headlineContent = { Text(label) },
+                                        leadingContent = { Icon(icon, null, tint = accent) },
+                                        trailingContent = { Icon(Icons.Default.ChevronRight, null) },
+                                        modifier = Modifier
+                                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .clickable { menuOpen = false; action() }
+                                    )
+                                }
+                                Text(
+                                    "Версия ${BuildConfig.VERSION_NAME}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)
+                                )
+                            }
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = background)
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp)
         ) {
-            Column(
-                Modifier.verticalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 20.dp, bottom = 32.dp)
-            ) {
+            item {
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    "СЕЙЧАС ИГРАЕТ",
-                    color = secondaryText,
-                    fontSize = 11.sp,
-                    letterSpacing = 2.sp
-                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("СЕЙЧАС ИГРАЕТ", color = secondaryText, fontSize = 11.sp, letterSpacing = 2.sp)
+                    selectedSong?.takeIf { it.uri.scheme == "content" }?.let { song ->
+                        Heart(song.uri.toString() in favorites, accent) { toggleFavorite(song) }
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
 
                 CoverArt(selectedSong, accent, surface, Modifier.fillMaxWidth().aspectRatio(1.15f))
@@ -209,171 +344,6 @@ fun MusicScreen(
                     }
                 }
 
-                selectedSong?.let { song ->
-                    Heart(song.uri.toString() in favorites, accent) { toggleFavorite(song) }
-                }
-                SleepTimer()
-            }
-        }
-    }
-
-    LaunchedEffect(isPlaying, selectedSong) {
-        while (isPlaying) {
-            onProgress()
-            delay(500)
-        }
-        onProgress()
-    }
-
-    val normalSongs = songs.filter { !it.voice && !it.other }
-    val voiceSongs = songs.filter { it.voice }
-    val otherSongs = songs.filter { it.other }
-
-    val visibleSongs = when {
-        specialCategory == "voice" -> voiceSongs
-        specialCategory == "other" -> otherSongs
-        selectedAlbum != null -> normalSongs.filter {
-            it.folder == selectedFolder &&
-                it.artist == selectedArtist &&
-                it.album == selectedAlbum
-        }
-        selectedArtist != null -> normalSongs.filter {
-            it.folder == selectedFolder && it.artist == selectedArtist
-        }
-        selectedFolder != null -> normalSongs.filter {
-            it.folder == selectedFolder
-        }
-        else -> emptyList()
-    }
-
-    val pageTitle = when {
-        specialCategory == "voice" -> "Голосовые записи"
-        specialCategory == "other" -> "Другие аудиофайлы"
-        selectedAlbum != null -> selectedAlbum!!
-        selectedArtist != null -> selectedArtist!!
-        selectedFolder != null -> selectedFolder!!
-        else -> "Моя музыка"
-    }
-
-    fun goBack() {
-        when {
-            specialCategory != null -> specialCategory = null
-            selectedAlbum != null -> selectedAlbum = null
-            selectedArtist != null -> selectedArtist = null
-            selectedFolder != null -> selectedFolder = null
-        }
-    }
-
-    Scaffold(
-        containerColor = background,
-        bottomBar = {
-            selectedSong?.let { song ->
-                Surface(color = surface, modifier = Modifier.clickable { playerOpen = true }) {
-                    Row(
-                        Modifier.fillMaxWidth().navigationBarsPadding().padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CoverArt(song, accent, background, Modifier.size(48.dp))
-                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                            Text(song.title, color = textColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(song.artist, color = secondaryText, fontSize = 12.sp, maxLines = 1)
-                        }
-                        IconButton(onClick = onToggle) {
-                            PlayerIcon(if (isPlaying) "pause" else "play", accent)
-                        }
-                        IconButton(onClick = onNext) { PlayerIcon("next", textColor) }
-                    }
-                }
-            }
-        },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text("Light Music", color = textColor, fontWeight = FontWeight.Bold)
-                },
-                actions = {
-                    var menuOpen by remember { mutableStateOf(false) }
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(
-                                androidx.compose.ui.res.painterResource(R.drawable.ic_menu_list),
-                                contentDescription = "Меню",
-                                tint = textColor
-                            )
-                        }
-                        if (menuOpen) {
-                            ModalBottomSheet(onDismissRequest = { menuOpen = false }) {
-                                Text(
-                                    "Light Music",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-                                )
-                                listOf(
-                                    Triple("Поиск музыки", Icons.Default.Search, onInternet),
-                                    Triple("Плейлисты", Icons.Default.LibraryMusic, onPlaylists),
-                                    Triple("Настройки", Icons.Default.Settings, onSettings)
-                                ).forEach { (label, icon, action) ->
-                                    ListItem(
-                                        headlineContent = { Text(label) },
-                                        leadingContent = { Icon(icon, null, tint = accent) },
-                                        trailingContent = { Icon(Icons.Default.ChevronRight, null) },
-                                        modifier = Modifier
-                                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .clickable { menuOpen = false; action() }
-                                    )
-                                }
-                                Text(
-                                    "Версия ${BuildConfig.VERSION_NAME}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)
-                                )
-                            }
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = background)
-            )
-        }
-    ) { padding ->
-        LazyColumn(
-            Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp)
-        ) {
-            item {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("Поиск по своей музыке") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                FilterChip(
-                    selected = onlyFavorites,
-                    onClick = { onlyFavorites = !onlyFavorites },
-                    label = { Text("♥ Избранное") }
-                )
-            }
-            if (query.isNotBlank() || onlyFavorites) {
-                val found = songs.filter {
-                    (!onlyFavorites || it.uri.toString() in favorites) &&
-                        (it.title.contains(query.trim(), true) || it.artist.contains(query.trim(), true))
-                }
-                if (found.isEmpty()) item { Text("Ничего не найдено", color = secondaryText) }
-                items(found) { song ->
-                    ListItem(
-                        headlineContent = { Text(song.title, maxLines = 1) },
-                        supportingContent = { Text(song.artist, maxLines = 1) },
-                        trailingContent = {
-                            Heart(song.uri.toString() in favorites, accent) { toggleFavorite(song) }
-                        },
-                        modifier = Modifier.clickable { onPlay(song) }
-                    )
-                }
-            } else {
-            item {
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = surface)
                 Spacer(Modifier.height(14.dp))
@@ -515,7 +485,6 @@ fun MusicScreen(
                         onClick = { onPlay(song) }
                     )
                 }
-            }
             }
         }
     }

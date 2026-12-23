@@ -6,9 +6,6 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.media.AudioManager
 import android.media.audiofx.Equalizer
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -23,22 +20,6 @@ class PlaybackService : MediaSessionService() {
     companion object {
         var audioSessionId = 0
         var equalizer: Equalizer? = null
-
-        private var current: ExoPlayer? = null
-        private val handler = Handler(Looper.getMainLooper())
-        private var sleepEnd = 0L
-        private var sleepChoice = 0
-        private val sleep = Runnable { current?.pause() }
-
-        fun sleepMinutes() =
-            if (SystemClock.uptimeMillis() < sleepEnd) sleepChoice else 0
-
-        fun setSleepTimer(minutes: Int) {
-            handler.removeCallbacks(sleep)
-            sleepChoice = minutes
-            sleepEnd = SystemClock.uptimeMillis() + minutes * 60_000L
-            if (minutes > 0) handler.postDelayed(sleep, minutes * 60_000L)
-        }
     }
 
     private var session: MediaSession? = null
@@ -59,7 +40,6 @@ class PlaybackService : MediaSessionService() {
 
         audioSessionId = getSystemService(AudioManager::class.java).generateAudioSessionId()
         player.setAudioSessionId(audioSessionId)
-        current = player
 
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
@@ -83,8 +63,6 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
     override fun onDestroy() {
-        setSleepTimer(0)
-        current = null
         equalizer?.release()
         equalizer = null
         session?.player?.release()
