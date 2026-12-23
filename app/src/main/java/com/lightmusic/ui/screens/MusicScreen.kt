@@ -92,6 +92,8 @@ fun MusicScreen(
     repeatMode: Int,
     onSettings: () -> Unit,
     onPlaylists: () -> Unit,
+    playlists: List<com.lightmusic.model.Playlist>,
+    onOpenPlaylist: (String) -> Unit,
     onInternet: () -> Unit,
     onPlay: (Song) -> Unit,
     onToggle: () -> Unit,
@@ -371,6 +373,19 @@ fun MusicScreen(
                     )
                 }
                 Spacer(Modifier.height(8.dp))
+                if (pageTitle == "Моя музыка") {
+                    playlists.forEach { playlist ->
+                        ListItem(
+                            headlineContent = { Text(playlist.name, maxLines = 1) },
+                            supportingContent = { Text("Треков: ${playlist.songUris.size}") },
+                            leadingContent = { Icon(Icons.Default.LibraryMusic, null, tint = accent) },
+                            modifier = Modifier
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onOpenPlaylist(playlist.id) }
+                        )
+                    }
+                }
             }
 
             if (songs.isEmpty()) {

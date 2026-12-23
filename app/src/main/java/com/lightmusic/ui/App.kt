@@ -346,6 +346,11 @@ fun LightMusicApp(
                     shuffleEnabled = shuffleEnabled,
                     repeatMode = repeatMode,
                     onSettings = { settingsOpen = true },
+                    playlists = playlists,
+                    onOpenPlaylist = {
+                        openedPlaylistId = it
+                        playlistsOpen = true
+                    },
                     onPlaylists = {
                         playlistsOpen = true
                         openedPlaylistId = null
